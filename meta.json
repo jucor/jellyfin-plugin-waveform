@@ -1,0 +1,18 @@
+{
+  "category": "General",
+  "changelog": "First version.",
+  "description": "Computes the peaks of every music track in a scheduled task, and serves them at GET /Waveform/{itemId} so apps can draw a waveform seek bar.",
+  "guid": "6460bde7-334e-47fa-b25d-f5c662e0333a",
+  "name": "Waveform",
+  "overview": "Waveform data for music seek bars",
+  "owner": "jucor",
+  "targetAbi": "12.3.0.0",
+  "timestamp": "2026-12-03T00:00:00.0000000Z",
+  "version": "1.0.0.0",
+  "status": "Active",
+  "autoUpdate": false,
+  "imagePath": "",
+  "assemblies": [
+    "Jellyfin.Plugin.Waveform.dll"
+  ]
+}
