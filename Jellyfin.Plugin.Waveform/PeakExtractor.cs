@@ -154,13 +154,13 @@ public sealed class PeakExtractor
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                throw new TimeoutException($"ffmpeg took more than {Timeout} to decode {path}");
+                throw new TimeoutException($"ffmpeg took more than {Timeout}");
             }
 
             if (process.ExitCode != 0 || peaks is null)
             {
                 var message = (await errors.ConfigureAwait(false)).Trim();
-                throw new InvalidDataException($"ffmpeg failed (exit code {process.ExitCode}) on {path}: {message}");
+                throw new InvalidDataException($"ffmpeg failed (exit code {process.ExitCode}): {message}");
             }
 
             return peaks;
