@@ -123,7 +123,74 @@ public sealed class PeakExtractorTests : IDisposable
         await extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None);
 
         Assert.True(File.Exists(nice), "ffmpeg was not run");
-        Assert.True(int.Parse(File.ReadAllText(nice).Trim(), System.Globalization.CultureInfo.InvariantCulture) > 0, "ffmpeg ran at nice 0");
+        // Relative to the tests' own nice value: a niced test runner would pass on it alone.
+        var own = int.Parse(File.ReadAllText("/proc/self/stat").Split(')')[1].Split(' ')[17], System.Globalization.CultureInfo.InvariantCulture);
+        var ffmpeg = int.Parse(File.ReadAllText(nice).Trim(), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(ffmpeg > own, $"ffmpeg ran at nice {ffmpeg}, the tests at {own}");
+    }
+
+    [Fact]
+    public async Task ReportsOnlyTheEndOfALongErrorOutput()
+    {
+        // A damaged file can make ffmpeg print an error per frame.
+        var extractor = FakeFfmpeg("""
+            i=0; while [ $i -lt 20000 ]; do echo "Header missing in frame $i" >&2; i=$((i+1)); done
+            echo 'Error while decoding stream #0:0: Invalid data found' >&2
+            exit 1
+            """);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+
+        Assert.Contains("Invalid data found", error.Message, StringComparison.Ordinal);
+        Assert.True(error.Message.Length < 2000, $"a {error.Message.Length}-character message");
+    }
+
+    [Fact]
+    public async Task KeepsReadingWhileFfmpegWritesALotOfErrors()
+    {
+        var audio = Path.Combine(_dir, "out.au");
+        File.WriteAllBytes(audio, TestAudio.Au(Rate, 2, Stereo));
+        // More than a pipe buffer on stderr before any audio: reading one stream after the other would hang.
+        var extractor = FakeFfmpeg($"head -c 1048576 /dev/zero | tr '\\0' x >&2\ncat '{audio}'", TimeSpan.FromSeconds(10));
+
+        AssertPeaks(StereoPeaks, await extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task KillsFfmpegWhenItsOutputIsNotAu()
+    {
+        var wav = Path.Combine(_dir, "out.wav");
+        File.WriteAllBytes(wav, TestAudio.Au(Rate, 2, Stereo, magic: 0x52494646));
+        var pidFile = Path.Combine(_dir, "pid");
+        var extractor = FakeFfmpeg($"echo $$ > '{pidFile}'\ncat '{wav}'\nexec sleep 60");
+        var clock = Stopwatch.StartNew();
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"took {clock.Elapsed}");
+        var pid = int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(SpinWait.SpinUntil(() => IsGone(pid), TimeSpan.FromSeconds(5)), "ffmpeg is still running");
+    }
+
+    [Fact]
+    public async Task ATimeoutPartWayThroughIsStillATimeout()
+    {
+        var audio = Path.Combine(_dir, "out.au");
+        File.WriteAllBytes(audio, TestAudio.Au(Rate, 2, Stereo));
+        var extractor = FakeFfmpeg($"cat '{audio}'\nexec sleep 60", TimeSpan.FromMilliseconds(500));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ACancellationPartWayThroughIsStillACancellation()
+    {
+        var audio = Path.Combine(_dir, "out.au");
+        File.WriteAllBytes(audio, TestAudio.Au(Rate, 2, Stereo));
+        var extractor = FakeFfmpeg($"cat '{audio}'\nexec sleep 60");
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extractor.ExtractAsync(AwkwardPath, Slice, cancel.Token));
     }
 
     [Fact]

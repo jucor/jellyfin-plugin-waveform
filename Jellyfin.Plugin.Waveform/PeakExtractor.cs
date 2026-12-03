@@ -22,6 +22,7 @@ public sealed class PeakExtractor
     private const uint AuMagic = 0x2E736E64; // ".snd"
     private const uint AuFloat32 = 6;
     private const int BufferSize = 1 << 16;
+    private const int MaxErrorLength = 1000;
 
     private readonly IMediaEncoder _mediaEncoder;
     private readonly ILogger<PeakExtractor> _logger;
@@ -159,7 +160,9 @@ public sealed class PeakExtractor
 
             if (process.ExitCode != 0 || peaks is null)
             {
+                // The end only: a damaged file can make ffmpeg report every frame.
                 var message = (await errors.ConfigureAwait(false)).Trim();
+                message = message.Length > MaxErrorLength ? "..." + message[^MaxErrorLength..] : message;
                 throw new InvalidDataException($"ffmpeg failed (exit code {process.ExitCode}): {message}");
             }
 
@@ -180,9 +183,10 @@ public sealed class PeakExtractor
                 process.Kill(entireProcessTree: true);
             }
         }
-        catch (InvalidOperationException)
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or AggregateException)
         {
-            // It exited in the meantime.
+            // It exited in the meantime, or could not be killed: nothing more to do, and this
+            // also runs on the timeout's timer thread, where an exception would end the server.
         }
     }
 }
