@@ -86,6 +86,7 @@ public sealed class WaveformTaskTests : IDisposable
         Assert.NotNull(_query);
         Assert.Equal(new[] { BaseItemKind.Audio }, _query!.IncludeItemTypes);
         Assert.True(_query.Recursive, "only the top level was asked for");
+        Assert.False(_query.IsVirtualItem);
         Assert.Equal(new[] { stale.Path, added.Path }, Analysed());
         Assert.Equal(new[] { 0.3, 0.7 }, Samples(stale));
         Assert.Equal(new[] { 0.3, 0.7 }, Samples(added));
@@ -104,6 +105,18 @@ public sealed class WaveformTaskTests : IDisposable
         Assert.Equal(new[] { bad.Path, good.Path }, Analysed());
         Assert.Null(Samples(bad));
         Assert.Equal(new[] { 0.3, 0.7 }, Samples(good));
+    }
+
+    [Fact]
+    public async Task ATrackWithNoPathIsLeftAlone()
+    {
+        var channel = new Audio { Id = Guid.NewGuid(), Path = null };
+        var good = Track("good.flac");
+
+        var exception = await Record.ExceptionAsync(() => Run(CancellationToken.None, channel, good));
+
+        Assert.Null(exception);
+        Assert.Equal(new[] { good.Path }, Analysed());
     }
 
     [Fact]

@@ -11,10 +11,15 @@ namespace Jellyfin.Plugin.Waveform;
 public sealed record FileStamp(DateTime DateModified, long Size)
 {
     /// <summary>Reads the stamp of a file.</summary>
-    /// <param name="path">The file.</param>
-    /// <returns>Its stamp, or <c>null</c> if it does not exist.</returns>
-    public static FileStamp? Of(string path)
+    /// <param name="path">The file, if any: channel audio can have no path.</param>
+    /// <returns>Its stamp, or <c>null</c> if there is no such file.</returns>
+    public static FileStamp? Of(string? path)
     {
+        if (string.IsNullOrEmpty(path))
+        {
+            return null;
+        }
+
         var info = new FileInfo(path);
         return info.Exists ? new FileStamp(info.LastWriteTimeUtc, info.Length) : null;
     }

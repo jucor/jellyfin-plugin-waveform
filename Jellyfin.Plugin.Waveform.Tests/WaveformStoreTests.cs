@@ -139,4 +139,15 @@ public sealed class WaveformStoreTests : IDisposable
     {
         Assert.Null(FileStamp.Of(Path.Combine(_dir, "gone.flac")));
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void NoPathHasNoStamp(string? path)
+    {
+        // Channel audio can have no path (ChannelManager sets it from an optional media source).
+        FileStamp? stamp = Source;
+        Assert.Null(Record.Exception(() => stamp = FileStamp.Of(path)));
+        Assert.Null(stamp);
+    }
 }

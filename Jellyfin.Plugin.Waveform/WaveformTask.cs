@@ -72,21 +72,21 @@ public class WaveformTask : IScheduledTask
         {
             cancellationToken.ThrowIfCancellationRequested();
             var track = tracks[i];
-            // A track that is not a file here (a stream URL, a missing file) has no stamp.
-            if (FileStamp.Of(track.Path) is { } source && _store.ReadCurrent(track.Id, source) is null)
+            try
             {
-                try
+                // A track that is not a file here (no path, a stream URL, a missing file) has no stamp.
+                if (FileStamp.Of(track.Path) is { } source && _store.ReadCurrent(track.Id, source) is null)
                 {
                     var peaks = await _extractor.ExtractAsync(track.Path, _store.SampleDuration, cancellationToken).ConfigureAwait(false);
                     _store.Write(track.Id, source, peaks);
                     analysed++;
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
-                {
-                    // One bad file must not stop the others; it is tried again on the next run.
-                    failed++;
-                    _logger.LogWarning("No waveform for {Path}: {Error}", track.Path, e.Message);
-                }
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                // One bad file must not stop the others; it is tried again on the next run.
+                failed++;
+                _logger.LogWarning("No waveform for {Path}: {Error}", track.Path, e.Message);
             }
 
             progress.Report(100.0 * (i + 1) / tracks.Count);

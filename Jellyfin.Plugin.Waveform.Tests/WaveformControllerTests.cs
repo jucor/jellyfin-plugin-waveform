@@ -122,6 +122,19 @@ public sealed class WaveformControllerTests : IDisposable
     }
 
     [Fact]
+    public void NotFoundForATrackWithNoFile()
+    {
+        var track = new Audio();
+        Library(track);
+        Analysed();
+        track.Path = null;
+
+        ActionResult<WaveformDto>? result = null;
+        Assert.Null(Record.Exception(() => result = Get(TrackId, Alice)));
+        Assert.IsType<NotFoundResult>(result!.Result);
+    }
+
+    [Fact]
     public void IsGetWaveformItemIdForSignedInUsersOnly()
     {
         var controller = typeof(WaveformController);
