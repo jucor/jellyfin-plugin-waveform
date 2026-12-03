@@ -1,0 +1,343 @@
+"""End-to-end test of the Waveform plugin on a scratch Jellyfin container.
+
+Builds a small music library of generated tracks with known loud and quiet sections (one
+named with spaces, both quotes and a colon, one mono, one stereo with a louder right
+channel, one that is not audio at all), installs the plugin, runs its scheduled task through
+the API, and checks GET /Waveform/{itemId}:
+  - 404 before the task has run; 200 after, with about one sample per 0.1 s;
+  - loud sections high and quiet ones low; the louder channel wins; mono is not attenuated;
+  - PascalCase by default, camelCase when asked with Jellyfin's profile header;
+  - 404 for an unknown id, for an album, and for a user who cannot see the library;
+    401 without a token;
+  - the broken file is skipped and the task still completes;
+  - a file changed on disk reads 404 until the task runs again, then the new waveform;
+  - a track removed from the library loses its waveform file.
+
+Run from the project root (tools/mac.sh e2e does this on the Mac):
+  uv run --no-project python e2e/run_e2e.py [--no-plugin] [--keep] [--extra-track FILE]
+--no-plugin runs the same checks without installing the plugin: they must fail (RED).
+--extra-track adds a real file to the library and reports how long the task took.
+Needs dist/ from `tools/mac.sh build` unless --no-plugin.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+IMAGE = "jellyfin/jellyfin:12.3.20261023-013714"  # the NAS's pinned image (jellyfin.yml)
+NAME = "wf-e2e"
+PORT = 18097
+BASE = f"http://127.0.0.1:{PORT}"
+PLUGIN_ID = "6460bde7-334e-47fa-b25d-f5c662e0333a"
+PLUGIN_DIR = "/config/plugins/Waveform_1.0.0.0"
+DATA_DIR = "/config/plugins/Jellyfin.Plugin.Waveform"  # BasePlugin.DataFolderPath
+TASK_KEY = "WaveformPeaks"
+FFMPEG = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
+DOCKER = os.environ.get("DOCKER", "docker")
+CLIENT = 'MediaBrowser Client="wf-e2e", Device="e2e", DeviceId="wf-e2e", Version="1.0"'
+CAMEL = 'application/json; profile="CamelCase"'
+
+ALBUM = "/media/music/E2E Artist/E2E Album"
+LOUD = "01 Loud quiet loud.mp3"
+QUOTED = "02 The \"Quoted\" Track: it's here.flac"
+MONO = "03 Mono.flac"
+CHANGING = "04 Changing.flac"
+BROKEN = "05 Broken.mp3"
+REMOVED = "06 To be removed.flac"
+EXTRA = "07 Extra"
+
+
+def tone(seconds: float, *channels: str) -> list[str]:
+    """ffmpeg input: a 440 Hz sine per channel, each scaled by an expression of t."""
+    exprs = "|".join(f"({c})*sin(2*PI*440*t)" for c in channels)
+    # Quoted: the filter graph would otherwise split the expressions at their commas.
+    return ["-f", "lavfi", "-i", f"aevalsrc=exprs='{exprs}':s=44100:d={seconds}"]
+
+
+TRACKS = {
+    # 6 s: 0.8 for 2 s, 0.05 for 2 s, 0.8 for 2 s; stereo MP3.
+    LOUD: tone(6, "if(between(t,2,4),0.05,0.8)", "if(between(t,2,4),0.05,0.8)") + ["-c:a", "libmp3lame", "-q:a", "2"],
+    # 4 s: right channel 0.7 and left 0.3 for 2 s, then left 0.2 and right 0.1.
+    QUOTED: tone(4, "if(lt(t,2),0.3,0.2)", "if(lt(t,2),0.7,0.1)") + ["-c:a", "flac"],
+    MONO: tone(3, "0.6") + ["-c:a", "flac"],
+    CHANGING: tone(5, "0.4") + ["-c:a", "flac"],
+    REMOVED: tone(2, "0.5") + ["-c:a", "flac"],
+}
+CHANGED = tone(2.5, "0.9", "0.9") + ["-c:a", "flac"]
+
+failures: list[str] = []
+results: list[str] = []
+
+
+class ApiError(Exception):
+    pass
+
+
+def check(ok: bool, what: str) -> None:
+    results.append(("PASS " if ok else "FAIL ") + what)
+    print(results[-1], flush=True)
+    if not ok:
+        failures.append(what)
+
+
+def docker(*args: str, check_rc: bool = True) -> str:
+    r = subprocess.run([DOCKER, *args], capture_output=True, text=True)
+    if check_rc and r.returncode != 0:
+        sys.exit(f"docker {' '.join(args)} failed:\n{r.stderr}")
+    return r.stdout
+
+
+def on_media(entrypoint: str, *args: str) -> None:
+    """Runs a command from the Jellyfin image with the media volume writable."""
+    docker("run", "--rm", "--cpus", "4", "-v", f"{NAME}-media:/media", "--entrypoint", entrypoint, IMAGE, *args)
+
+
+def request(method: str, path: str, token: str | None = None, body=None, query=None, accept=None, auth=True):
+    """Returns (status, parsed JSON or text)."""
+    url = BASE + path + ("?" + urllib.parse.urlencode(query, doseq=True) if query else "")
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json"}
+    if auth:
+        headers["Authorization"] = CLIENT + (f', Token="{token}"' if token else "")
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw, status, ctype = resp.read(), resp.status, resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        raw, status, ctype = e.read(), e.code, e.headers.get("Content-Type", "")
+    return status, json.loads(raw) if raw and "json" in ctype else raw.decode(errors="replace")
+
+
+def api(method: str, path: str, token: str | None = None, body=None, query=None):
+    status, value = request(method, path, token, body, query)
+    if status not in (200, 204):
+        raise ApiError(f"{method} {path} -> {status}: {str(value)[:300]}")
+    return value
+
+
+def wait_for(what: str, probe, timeout: float = 240):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            value = probe()
+            if value:
+                return value
+        except (ApiError, urllib.error.URLError, ConnectionError, TimeoutError, json.JSONDecodeError):
+            pass
+        time.sleep(2)
+    sys.exit(f"timed out waiting for {what}")
+
+
+def cleanup() -> None:
+    docker("rm", "-f", NAME, check_rc=False)
+    docker("volume", "rm", "-f", f"{NAME}-config", f"{NAME}-media", check_rc=False)
+
+
+def make_media(extra: str | None) -> None:
+    on_media("mkdir", "-p", ALBUM)
+    for name, args in TRACKS.items():
+        on_media(FFMPEG, "-nostdin", "-v", "error", *args, f"{ALBUM}/{name}")
+    # Not audio at all: Jellyfin lists it by its extension, ffmpeg cannot decode it.
+    on_media("sh", "-c", 'head -c 65536 /dev/urandom > "$1"', "sh", f"{ALBUM}/{BROKEN}")
+    if extra:
+        src = os.path.abspath(extra)
+        docker("run", "--rm", "-v", f"{NAME}-media:/media", "-v", f"{os.path.dirname(src)}:/src:ro",
+               "--entrypoint", "cp", IMAGE, f"/src/{os.path.basename(src)}",
+               f"{ALBUM}/{EXTRA}{os.path.splitext(src)[1]}")
+
+
+def start_server(with_plugin: bool) -> None:
+    docker("create", "--name", NAME, "--cpus", "4", "--memory", "3g", "-p", f"127.0.0.1:{PORT}:8096",
+           "-v", f"{NAME}-config:/config", "-v", f"{NAME}-media:/media:ro", IMAGE)
+    if with_plugin:
+        if not os.path.exists("dist/Jellyfin.Plugin.Waveform.dll"):
+            sys.exit("dist/ has no plugin: run tools/mac.sh build first")
+        # docker cp creates only the last directory level, and /config/plugins does not exist yet.
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree("dist", os.path.join(tmp, "plugins", os.path.basename(PLUGIN_DIR)))
+            docker("cp", os.path.join(tmp, "plugins"), f"{NAME}:/config/")
+    docker("start", NAME)
+
+
+def setup_server() -> tuple[str, str, str]:
+    # While it starts, a setup server answers every route with an HTML page (503 on the API).
+    wait_for("the server", lambda: isinstance(info := api("GET", "/System/Info/Public"), dict)
+             and "StartupWizardCompleted" in info)
+    api("POST", "/Startup/Configuration", body={
+        "UICulture": "en-US", "MetadataCountryCode": "US", "PreferredMetadataLanguage": "en"})
+    api("GET", "/Startup/User")
+    api("POST", "/Startup/User", body={"Name": "first", "Password": "e2e"})
+    api("POST", "/Startup/Complete")
+    login = wait_for("login", lambda: api("POST", "/Users/AuthenticateByName", body={"Username": "first", "Pw": "e2e"}))
+    token = login["AccessToken"]
+    second = api("POST", "/Users/New", token, body={"Name": "second", "Password": "e2e2"})["Id"]
+    policy = api("GET", f"/Users/{second}", token)["Policy"]
+    api("POST", f"/Users/{second}/Policy", token, body={**policy, "EnableAllFolders": False, "EnabledFolders": []})
+    second_token = api("POST", "/Users/AuthenticateByName", body={"Username": "second", "Pw": "e2e2"})["AccessToken"]
+    no_fetchers = [{"Type": t, "MetadataFetchers": [], "ImageFetchers": []} for t in ("MusicArtist", "MusicAlbum", "Audio")]
+    api("POST", "/Library/VirtualFolders", token,
+        query={"name": "Music", "collectionType": "music", "paths": "/media/music", "refreshLibrary": "true"},
+        body={"LibraryOptions": {"EnableRealtimeMonitor": False, "TypeOptions": no_fetchers}})
+    return token, login["User"]["Id"], second_token
+
+
+def tracks(token: str) -> dict[str, str]:
+    items = api("GET", "/Items", token, query={"IncludeItemTypes": "Audio", "Recursive": "true", "Fields": "Path"})["Items"]
+    return {os.path.basename(i.get("Path", "")): i["Id"] for i in items}
+
+
+def scan_idle(token: str) -> bool:
+    return all(t["State"] == "Idle" for t in api("GET", "/ScheduledTasks", token) if t["Key"] == "RefreshLibrary")
+
+
+def run_task(token: str) -> dict | None:
+    """Runs the plugin's task and returns its last result, or None if there is no such task."""
+    task = next((t for t in api("GET", "/ScheduledTasks", token) if t["Key"] == TASK_KEY), None)
+    if task is None:
+        return None
+    before = (task.get("LastExecutionResult") or {}).get("EndTimeUtc")
+    api("POST", f"/ScheduledTasks/Running/{task['Id']}", token)
+    return wait_for("the waveform task", lambda: (t := api("GET", f"/ScheduledTasks/{task['Id']}", token))["State"] == "Idle"
+                    and (r := t.get("LastExecutionResult")) and r.get("EndTimeUtc") != before and r, 900)
+
+
+def waveform(token: str | None, item: str, accept: str | None = None, auth: bool = True):
+    return request("GET", f"/Waveform/{item}", token, accept=accept, auth=auth)
+
+
+def samples_of(token: str, item: str) -> list[float]:
+    status, body = waveform(token, item)
+    return body["Samples"] if status == 200 and isinstance(body, dict) else []
+
+
+def between(values: list[float], low: float, high: float) -> bool:
+    return bool(values) and all(low <= v <= high for v in values)
+
+
+def server_log() -> list[str]:
+    r = subprocess.run([DOCKER, "logs", NAME], capture_output=True, text=True)
+    return (r.stdout + r.stderr).splitlines()
+
+
+def data_files() -> set[str]:
+    return set(docker("exec", NAME, "sh", "-c", f'ls -1 "{DATA_DIR}" 2>/dev/null || true').split())
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--no-plugin", action="store_true", help="RED run: same checks, no plugin")
+    ap.add_argument("--keep", action="store_true", help="leave the container running")
+    ap.add_argument("--extra-track", help="a real audio file to add, to time the task on it")
+    args = ap.parse_args()
+
+    cleanup()
+    make_media(args.extra_track)
+    start_server(with_plugin=not args.no_plugin)
+    try:
+        token, first, second_token = setup_server()
+        names = [*TRACKS, *([EXTRA + os.path.splitext(args.extra_track)[1]] if args.extra_track else [])]
+        ids = wait_for("the tracks", lambda: (t := tracks(token)) and all(n in t for n in names) and t)
+        wait_for("the library scan", lambda: scan_idle(token))
+        ids = tracks(token)
+        print("tracks:", json.dumps(ids, indent=1))
+        album = api("GET", "/Items", token, query={"IncludeItemTypes": "MusicAlbum", "Recursive": "true"})["Items"][0]["Id"]
+
+        plugins = api("GET", "/Plugins", token)
+        ours = [p for p in plugins if p["Id"].replace("-", "") == PLUGIN_ID.replace("-", "")]
+        print("plugin as listed:", ours[0] if ours else "absent")
+        check(bool(ours) and ours[0]["Status"] == "Active", "the plugin is loaded and Active")
+        task = next((t for t in api("GET", "/ScheduledTasks", token) if t["Key"] == TASK_KEY), None)
+        check(task is not None and task["Category"] == "Library",
+              f"the task is listed in the Library category (got {task and task['Category']})")
+
+        status, _ = waveform(token, ids[LOUD])
+        check(status == 404, f"404 before the task has run (got {status})")
+
+        result = run_task(token)
+        print("task result:", result)
+        check(result is not None and result["Status"] == "Completed",
+              f"the task completes despite the broken file (got {result and result['Status']})")
+        summary = [line for line in server_log() if "waveform" in line.lower()]
+        print("\n".join(summary[-12:]))
+        if BROKEN in ids:
+            check(any(BROKEN in line and "No waveform for" in line for line in summary),
+                  "the broken file is logged as skipped")
+        else:
+            print(f"note: Jellyfin did not list {BROKEN} as a track, so the task never saw it")
+
+        status, body = waveform(token, ids[LOUD])
+        loud = body.get("Samples", []) if isinstance(body, dict) else []
+        check(status == 200 and isinstance(body, dict) and list(body) == ["SampleDuration", "Samples"] and body["SampleDuration"] == 0.1,
+              f"200 with PascalCase {{SampleDuration: 0.1, Samples}} (got {status}, {str(body)[:120]})")
+        check(59 <= len(loud) <= 62, f"6 s of MP3 gives about 60 samples (got {len(loud)})")
+        check(between(loud[1:19], 0.75, 0.85) and between(loud[22:38], 0.0, 0.08) and between(loud[42:58], 0.75, 0.85),
+              f"loud sections near 0.8, quiet one near 0.05 (got {loud[:3]} ... {loud[28:31]} ... {loud[-4:]})")
+        check(bool(loud) and all(round(v, 3) == v for v in loud), "samples have at most 3 decimals")
+        status, body = waveform(token, ids[LOUD], accept=CAMEL)
+        check(status == 200 and isinstance(body, dict) and list(body) == ["sampleDuration", "samples"],
+              f"camelCase when asked with Jellyfin's profile header (got {status}, {str(body)[:80]})")
+
+        quoted = samples_of(token, ids[QUOTED])
+        check(len(quoted) == 40 and between(quoted[:20], 0.69, 0.71) and between(quoted[20:], 0.19, 0.21),
+              f"spaces, quotes and a colon in the name; the louder channel wins (got {len(quoted)}: {quoted[:2]} ... {quoted[-2:]})")
+        mono = samples_of(token, ids[MONO])
+        check(len(mono) == 30 and between(mono, 0.59, 0.61), f"mono at full level, not -3 dB (got {len(mono)}: {mono[:3]})")
+
+        status, _ = waveform(token, str(uuid.uuid4()))
+        check(status == 404, f"404 for an unknown id (got {status})")
+        status, _ = waveform(token, album)
+        check(status == 404, f"404 for an item that is not a track, the album (got {status})")
+        seen = api("GET", "/Items", second_token, query={"IncludeItemTypes": "Audio", "Recursive": "true"})["TotalRecordCount"]
+        status, _ = waveform(second_token, ids[LOUD])
+        check(seen == 0 and status == 404, f"404 for a user without access to the library (sees {seen} tracks, got {status})")
+        status, _ = waveform(None, ids[LOUD], auth=False)
+        check(status == 401, f"401 without a token (got {status})")
+
+        before = samples_of(token, ids[CHANGING])
+        on_media(FFMPEG, "-nostdin", "-v", "error", "-y", *CHANGED, f"{ALBUM}/{CHANGING}")
+        status, _ = waveform(token, ids[CHANGING])
+        check(len(before) == 50 and between(before, 0.39, 0.41) and status == 404,
+              f"a changed file reads 404 until analysed again (had {len(before)} at {before[:1]}, then {status})")
+        run_task(token)
+        after = samples_of(token, ids[CHANGING])
+        check(len(after) == 25 and between(after, 0.89, 0.91), f"the next run analyses the new file (got {len(after)}: {after[:2]})")
+
+        removed = ids[REMOVED].replace("-", "") + ".json"
+        files = data_files()
+        print(f"{DATA_DIR}: {len(files)} files")
+        had = removed in files
+        on_media("rm", f"{ALBUM}/{REMOVED}")
+        api("POST", "/Library/Refresh", token)
+        wait_for("the track to leave the library", lambda: REMOVED not in tracks(token) and scan_idle(token))
+        check(had and removed not in data_files(), f"a removed track's waveform file is deleted (was there: {had})")
+
+        if args.extra_track:
+            extra = samples_of(token, ids[names[-1]])
+            print(f"extra track: {len(extra)} samples, {len(extra) / 10:.0f} s of audio; the first run, "
+                  f"which also did {len(TRACKS)} tracks of 2-6 s: {[line for line in summary if 'Computed' in line][:1]}")
+    finally:
+        if failures or args.keep:
+            print(docker("logs", "--tail", "40", NAME, check_rc=False)[-4000:] if failures else "")
+        if not args.keep:
+            cleanup()
+
+    print("\n" + "\n".join(results))
+    print(f"\n{'FAILED' if failures else 'OK'}: {len(failures)} failing check(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

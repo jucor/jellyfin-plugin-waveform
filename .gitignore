@@ -4,3 +4,4 @@ out/
 dist/
 .e2e/
 .claude/
+__pycache__/
