@@ -1,13 +1,9 @@
 using System;
-using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using MediaBrowser.Controller.MediaEncoding;
-using Microsoft.Extensions.Logging.Abstractions;
-using Moq;
 using Xunit;
 
 namespace Jellyfin.Plugin.Waveform.Tests;
@@ -43,25 +39,6 @@ public sealed class PeakExtractorTests : IDisposable
 
     private static readonly double[] StereoPeaks = { 0.3, 0.6, 0.05 };
 
-    /// <summary>Sun AU as ffmpeg writes it: 24-byte header, an annotation, big-endian floats.</summary>
-    private static byte[] Au(int rate, int channels, float[] samples, int annotation = 8, uint encoding = 6, uint magic = 0x2E736E64)
-    {
-        var bytes = new byte[24 + annotation + (samples.Length * 4)];
-        var span = bytes.AsSpan();
-        BinaryPrimitives.WriteUInt32BigEndian(span, magic);
-        BinaryPrimitives.WriteUInt32BigEndian(span[4..], (uint)(24 + annotation));
-        BinaryPrimitives.WriteUInt32BigEndian(span[8..], uint.MaxValue);
-        BinaryPrimitives.WriteUInt32BigEndian(span[12..], encoding);
-        BinaryPrimitives.WriteUInt32BigEndian(span[16..], (uint)rate);
-        BinaryPrimitives.WriteUInt32BigEndian(span[20..], (uint)channels);
-        for (var i = 0; i < samples.Length; i++)
-        {
-            BinaryPrimitives.WriteSingleBigEndian(span[(24 + annotation + (i * 4))..], samples[i]);
-        }
-
-        return bytes;
-    }
-
     private static void AssertPeaks(double[] expected, double[]? actual)
     {
         Assert.NotNull(actual);
@@ -74,17 +51,7 @@ public sealed class PeakExtractorTests : IDisposable
 
     /// <summary>Writes a stand-in for ffmpeg: a shell script.</summary>
     private PeakExtractor FakeFfmpeg(string script, TimeSpan? timeout = null)
-    {
-        var path = Path.Combine(_dir, "ffmpeg");
-        File.WriteAllText(path, "#!/bin/sh\n" + script + "\n");
-        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        var encoder = new Mock<IMediaEncoder>();
-        encoder.Setup(e => e.EncoderPath).Returns(path);
-        return new PeakExtractor(encoder.Object, NullLogger<PeakExtractor>.Instance)
-        {
-            Timeout = timeout ?? TimeSpan.FromSeconds(30),
-        };
-    }
+        => TestAudio.FakeFfmpeg(_dir, script, timeout ?? TimeSpan.FromSeconds(30));
 
     private static bool IsGone(int pid)
     {
@@ -109,7 +76,7 @@ public sealed class PeakExtractorTests : IDisposable
     {
         foreach (var annotation in new[] { 8, 40 })
         {
-            using var stream = new MemoryStream(Au(Rate, 2, Stereo, annotation));
+            using var stream = new MemoryStream(TestAudio.Au(Rate, 2, Stereo, annotation));
             AssertPeaks(StereoPeaks, await PeakExtractor.ReadPeaksAsync(stream, Slice, CancellationToken.None));
         }
     }
@@ -126,7 +93,7 @@ public sealed class PeakExtractorTests : IDisposable
     [InlineData(0x52494646u, 6u)] // "RIFF": a WAV file, not AU
     public async Task RejectsAnythingButFloatAu(uint magic, uint encoding)
     {
-        using var stream = new MemoryStream(Au(Rate, 2, Stereo, encoding: encoding, magic: magic));
+        using var stream = new MemoryStream(TestAudio.Au(Rate, 2, Stereo, encoding: encoding, magic: magic));
         await Assert.ThrowsAsync<InvalidDataException>(() => PeakExtractor.ReadPeaksAsync(stream, Slice, CancellationToken.None));
     }
 
@@ -134,7 +101,7 @@ public sealed class PeakExtractorTests : IDisposable
     public async Task RunsFfmpegWithThePathAsOneArgumentAndReadsItsOutput()
     {
         var audio = Path.Combine(_dir, "out.au");
-        File.WriteAllBytes(audio, Au(Rate, 2, Stereo));
+        File.WriteAllBytes(audio, TestAudio.Au(Rate, 2, Stereo));
         var args = Path.Combine(_dir, "args.txt");
         var extractor = FakeFfmpeg($"printf '%s\\n' \"$@\" > '{args}'\ncat '{audio}'");
 
@@ -148,7 +115,7 @@ public sealed class PeakExtractorTests : IDisposable
     public async Task RunsFfmpegBelowNormalPriority()
     {
         var audio = Path.Combine(_dir, "out.au");
-        File.WriteAllBytes(audio, Au(Rate, 2, Stereo));
+        File.WriteAllBytes(audio, TestAudio.Au(Rate, 2, Stereo));
         var nice = Path.Combine(_dir, "nice.txt");
         // The priority is lowered just after the start: give it a moment.
         var extractor = FakeFfmpeg($"sleep 1\ncut -d ' ' -f 19 /proc/$$/stat > '{nice}'\ncat '{audio}'");
