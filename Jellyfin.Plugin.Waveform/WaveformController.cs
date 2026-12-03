@@ -47,7 +47,8 @@ public class WaveformController : ControllerBase
     {
         // The user check of Jellyfin's MediaSegmentsController: null if the item does not exist
         // or this user may not see it.
-        var userId = Guid.TryParse(User.FindFirst(UserIdClaim)?.Value, out var id) ? id : Guid.Empty;
+        var claim = User.FindFirst(UserIdClaim)?.Value;
+        var userId = string.IsNullOrEmpty(claim) ? Guid.Empty : Guid.Parse(claim);
         if (_libraryManager.GetItemById<BaseItem>(itemId, userId) is not Audio track
             || _store.ReadCurrent(track.Id, FileStamp.Of(track.Path)) is not { } waveform)
         {

@@ -48,7 +48,9 @@ public sealed class WaveformControllerTests : IDisposable
 
     private void Analysed() => _store.Write(TrackId, FileStamp.Of(_file)!, new[] { 0.5, 0.25 });
 
-    private ActionResult<WaveformDto> Get(Guid itemId, Guid user)
+    private ActionResult<WaveformDto> Get(Guid itemId, Guid user) => Get(itemId, user.ToString("N"));
+
+    private ActionResult<WaveformDto> Get(Guid itemId, string user)
     {
         var controller = new WaveformController(_library.Object, _store)
         {
@@ -56,7 +58,7 @@ public sealed class WaveformControllerTests : IDisposable
             {
                 HttpContext = new DefaultHttpContext
                 {
-                    User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("Jellyfin-UserId", user.ToString("N")) }, "Test")),
+                    User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("Jellyfin-UserId", user) }, "Test")),
                 },
             },
         };
@@ -132,6 +134,16 @@ public sealed class WaveformControllerTests : IDisposable
         ActionResult<WaveformDto>? result = null;
         Assert.Null(Record.Exception(() => result = Get(TrackId, Alice)));
         Assert.IsType<NotFoundResult>(result!.Result);
+    }
+
+    [Fact]
+    public void AMalformedUserClaimIsAnErrorNotAnAnonymousRequest()
+    {
+        // With no user, Jellyfin's library manager lets any item through (an API key's view),
+        // so a claim that cannot be read must fail, as Jellyfin's own GetUserId does.
+        _library.Setup(l => l.GetItemById<BaseItem>(TrackId, Guid.Empty)).Returns(new Audio { Id = TrackId, Path = _file });
+        Analysed();
+        Assert.Throws<FormatException>(() => Get(TrackId, "not-a-guid"));
     }
 
     [Fact]
