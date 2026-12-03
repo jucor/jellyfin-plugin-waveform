@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
@@ -90,6 +92,16 @@ public class WaveformTask : IScheduledTask
             }
 
             progress.Report(100.0 * (i + 1) / tracks.Count);
+        }
+
+        // Tracks removed while the server ran without the plugin, or during this run.
+        try
+        {
+            _store.Prune(tracks.Select(t => t.Id));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(e, "Could not delete the waveforms of removed tracks");
         }
 
         _logger.LogInformation(

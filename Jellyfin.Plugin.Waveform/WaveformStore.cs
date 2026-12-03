@@ -86,6 +86,27 @@ public sealed class WaveformStore
         File.Move(temporary, path, overwrite: true);
     }
 
+    /// <summary>Deletes the waveform of every item not listed, and any half-written file.</summary>
+    /// <param name="itemIds">The items whose waveforms stay.</param>
+    public void Prune(IEnumerable<Guid> itemIds)
+    {
+        if (!Directory.Exists(_directory))
+        {
+            return;
+        }
+
+        var keep = itemIds.Select(id => Path.GetFileName(PathOf(id))).ToHashSet(StringComparer.Ordinal);
+        foreach (var file in Directory.EnumerateFiles(_directory))
+        {
+            var name = Path.GetFileName(file);
+            if (name.EndsWith(".tmp", StringComparison.Ordinal)
+                || (name.EndsWith(".json", StringComparison.Ordinal) && !keep.Contains(name)))
+            {
+                File.Delete(file);
+            }
+        }
+    }
+
     /// <summary>Deletes an item's waveform, if there is one.</summary>
     /// <param name="itemId">The item.</param>
     public void Delete(Guid itemId)

@@ -55,7 +55,8 @@ cannot collide with it.
   `<config>/plugins/Jellyfin.Plugin.Waveform/<itemId>.json`, never next to the media. It records
   the source file's modification time and size and the slice length: if any of them no longer
   matches, the endpoint answers 404 and the next run redoes the track.
-- When a track leaves the library, its file is deleted.
+- When a track leaves the library, its file is deleted. Each complete run also deletes the files
+  of tracks no longer in the library (removed while the plugin was off, or during the run).
 
 ## Speed
 

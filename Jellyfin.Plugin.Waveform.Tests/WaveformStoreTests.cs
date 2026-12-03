@@ -150,4 +150,27 @@ public sealed class WaveformStoreTests : IDisposable
         Assert.Null(Record.Exception(() => stamp = FileStamp.Of(path)));
         Assert.Null(stamp);
     }
+
+    [Fact]
+    public void PruneKeepsListedItemsAndDeletesTheRest()
+    {
+        var other = Guid.Parse("1e2d3c4b-5a69-4788-9900-aabbccddeeff");
+        Store().Write(Item, Source, new[] { 0.25 });
+        Store().Write(other, Source, new[] { 0.5 });
+        File.WriteAllText(Store().PathOf(other) + ".tmp", "{\"Si");
+        File.WriteAllText(Path.Combine(_dir, "notes.txt"), "not ours to delete");
+
+        Store().Prune(new[] { Item });
+
+        Assert.Equal(
+            new[] { "0f8fad5bd9cb469fa16570867728950e.json", "notes.txt" },
+            Directory.GetFiles(_dir).Select(Path.GetFileName).Order());
+    }
+
+    [Fact]
+    public void PruningAStoreNeverWrittenIsNotAnError()
+    {
+        var store = new WaveformStore(Path.Combine(_dir, "never", "created"), Slice, Decimals);
+        Assert.Null(Record.Exception(() => store.Prune(new[] { Item })));
+    }
 }

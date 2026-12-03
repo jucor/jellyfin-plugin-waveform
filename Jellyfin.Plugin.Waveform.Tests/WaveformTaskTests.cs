@@ -120,6 +120,19 @@ public sealed class WaveformTaskTests : IDisposable
     }
 
     [Fact]
+    public async Task AfterARunOnlyTheListedTracksKeepAWaveform()
+    {
+        var kept = Track("kept.flac");
+        var removed = Guid.Parse("9f9f9f9f-0000-4000-8000-123456789abc");
+        _store.Write(removed, FileStamp.Of(kept.Path)!, new[] { 0.4 });
+
+        await Run(CancellationToken.None, kept);
+
+        Assert.False(File.Exists(_store.PathOf(removed)), "the waveform of a track no longer in the library is still there");
+        Assert.True(File.Exists(_store.PathOf(kept.Id)), "the listed track has no waveform");
+    }
+
+    [Fact]
     public async Task ATrackWhoseFileIsGoneIsLeftAlone()
     {
         var gone = Track("gone.flac");
