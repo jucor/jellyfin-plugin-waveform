@@ -172,7 +172,7 @@ def start_server(with_plugin: bool) -> None:
     docker("start", NAME)
 
 
-def setup_server() -> tuple[str, str, str]:
+def setup_server() -> tuple[str, str]:
     # While it starts, a setup server answers every route with an HTML page (503 on the API).
     wait_for("the server", lambda: isinstance(info := api("GET", "/System/Info/Public"), dict)
              and "StartupWizardCompleted" in info)
@@ -191,7 +191,7 @@ def setup_server() -> tuple[str, str, str]:
     api("POST", "/Library/VirtualFolders", token,
         query={"name": "Music", "collectionType": "music", "paths": "/media/music", "refreshLibrary": "true"},
         body={"LibraryOptions": {"EnableRealtimeMonitor": False, "TypeOptions": no_fetchers}})
-    return token, login["User"]["Id"], second_token
+    return token, second_token
 
 
 def tracks(token: str) -> dict[str, str]:
@@ -247,9 +247,9 @@ def main() -> int:
     make_media(args.extra_track)
     start_server(with_plugin=not args.no_plugin)
     try:
-        token, first, second_token = setup_server()
+        token, second_token = setup_server()
         names = [*TRACKS, *([EXTRA + os.path.splitext(args.extra_track)[1]] if args.extra_track else [])]
-        ids = wait_for("the tracks", lambda: (t := tracks(token)) and all(n in t for n in names) and t)
+        wait_for("the tracks", lambda: all(n in tracks(token) for n in names))
         wait_for("the library scan", lambda: scan_idle(token))
         ids = tracks(token)
         print("tracks:", json.dumps(ids, indent=1))
@@ -268,15 +268,11 @@ def main() -> int:
 
         result = run_task(token)
         print("task result:", result)
-        check(result is not None and result["Status"] == "Completed",
-              f"the task completes despite the broken file (got {result and result['Status']})")
+        check(BROKEN in ids and result is not None and result["Status"] == "Completed",
+              f"the task completes despite the broken file (listed: {BROKEN in ids}, got {result and result['Status']})")
         summary = [line for line in server_log() if "waveform" in line.lower()]
         print("\n".join(summary[-12:]))
-        if BROKEN in ids:
-            check(any(BROKEN in line and "No waveform for" in line for line in summary),
-                  "the broken file is logged as skipped")
-        else:
-            print(f"note: Jellyfin did not list {BROKEN} as a track, so the task never saw it")
+        check(any(BROKEN in line and "No waveform for" in line for line in summary), "the broken file is logged as skipped")
 
         status, body = waveform(token, ids[LOUD])
         loud = body.get("Samples", []) if isinstance(body, dict) else []
@@ -299,6 +295,7 @@ def main() -> int:
         status, _ = waveform(token, str(uuid.uuid4()))
         check(status == 404, f"404 for an unknown id (got {status})")
         status, _ = waveform(token, album)
+        # Weak: an album is a folder, so it has no waveform either way; the unit tests cover the type check.
         check(status == 404, f"404 for an item that is not a track, the album (got {status})")
         seen = api("GET", "/Items", second_token, query={"IncludeItemTypes": "Audio", "Recursive": "true"})["TotalRecordCount"]
         status, _ = waveform(second_token, ids[LOUD])
