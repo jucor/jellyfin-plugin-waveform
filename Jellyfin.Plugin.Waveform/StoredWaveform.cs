@@ -1,11 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Text.Json.Serialization;
 
 namespace Jellyfin.Plugin.Waveform;
 
 /// <summary>
-/// A track's waveform as kept on disk, with the stamp of the file it was computed from.
+/// A track's waveform as the store keeps it, with the stamp of the file it was computed from.
 /// </summary>
 public sealed class StoredWaveform
 {
@@ -22,10 +21,8 @@ public sealed class StoredWaveform
     public IReadOnlyList<double> Samples { get; init; } = Array.Empty<double>();
 
     /// <summary>Gets the seconds of audio each loudness value was measured over, if measured.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? LoudnessWindowDuration { get; init; }
 
-    /// <summary>Gets the loudness of each slice in LUFS, if measured (files from before 1.2 have none).</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    /// <summary>Gets the loudness of each slice in LUFS, if measured.</summary>
     public IReadOnlyList<double>? Loudness { get; init; }
 }

@@ -56,8 +56,8 @@ public class WaveformController : ControllerBase
     /// <summary>Gets a track's loudness over time.</summary>
     /// <param name="itemId">The track.</param>
     /// <returns>
-    /// The loudness, or 404 in the same cases as the waveform, and for a track analysed by a
-    /// version before 1.2 until the task has measured it again.
+    /// The loudness, or 404 in the same cases as the waveform, and for a track whose loudness the
+    /// task has not measured yet.
     /// </returns>
     [HttpGet("{itemId}/Loudness")]
     [ProducesResponseType(StatusCodes.Status200OK)]

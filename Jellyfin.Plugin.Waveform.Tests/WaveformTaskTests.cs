@@ -4,7 +4,6 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Text.Json;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
@@ -255,31 +254,6 @@ public sealed class WaveformTaskTests : IDisposable
         Assert.Equal(new[] { track.Path }, Analysed());
         Assert.NotNull(Loudness(track));
         Assert.Single(Directory.GetFiles(Path.Combine(_dir, "waveforms"), "waveforms.db.damaged-*"));
-    }
-
-    [Fact]
-    public async Task FilesFromAnEarlierVersionAreImportedNotAnalysedAgain()
-    {
-        var kept = Track("kept.flac");
-        var stamp = FileStamp.Of(kept.Path)!;
-        var legacy = Path.Combine(_dir, "waveforms", kept.Id.ToString("N") + ".json");
-        Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
-        File.WriteAllText(legacy, JsonSerializer.Serialize(new StoredWaveform
-        {
-            DateModified = stamp.DateModified,
-            Size = stamp.Size,
-            SampleDuration = 0.2,
-            Samples = new[] { 0.9 },
-            LoudnessWindowDuration = 0.4,
-            Loudness = new[] { -9.0 },
-        }));
-
-        await Run(CancellationToken.None, kept);
-
-        Assert.Empty(Analysed());
-        Assert.False(File.Exists(legacy), "the earlier file is still there");
-        Assert.Equal(new[] { 0.9 }, Samples(kept));
-        Assert.Equal(new[] { -9.0 }, Loudness(kept));
     }
 
     [Fact]

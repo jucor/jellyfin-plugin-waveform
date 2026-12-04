@@ -18,8 +18,7 @@ the API, and checks GET /Waveform/Info, GET /Waveform/{itemId} and GET /Waveform
   - the broken file is skipped and the task still completes;
   - a file changed on disk reads 404 until the task runs again, then the new waveform;
   - a track removed from the library loses its waveform;
-  - everything is kept in one SQLite database; a JSON file left by 1.2 is served until the task
-    moves it in;
+  - everything is kept in one SQLite database;
   - a track added to the library gets its waveform after the scan, with no run by hand.
 
 Run from the project root (tools/mac.sh e2e does this on the Mac, tools/local.sh e2e here):
@@ -310,35 +309,6 @@ def stored_ids() -> set[str]:
             return {row[0] for row in con.execute("SELECT ItemId FROM Waveforms")}
 
 
-def downgrade_to_12(tracks_12: list[tuple[str, str, dict]]) -> bool:
-    """Leaves tracks as an upgrade from 1.2 finds them: no row in the database, a JSON file
-    stamped with the track's file as it is, holding the given fields. Done with the server
-    stopped, then restarted. Returns whether the stopped server had left a clean database (no
-    write-ahead log that would be replayed over the edited copy)."""
-    stamps = {}
-    for path, item, _ in tracks_12:
-        seconds, size = docker("exec", NAME, "stat", "-c", "%.9Y %s", path).split()
-        whole, frac = seconds.split(".")
-        stamps[item] = (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(whole))) + "." + frac[:7] + "Z", int(size))
-    docker("stop", NAME)
-    with tempfile.TemporaryDirectory() as tmp:
-        docker("cp", f"{NAME}:{DATA_DIR}/.", tmp)
-        clean = not os.path.exists(os.path.join(tmp, "waveforms.db-wal")) or os.path.getsize(os.path.join(tmp, "waveforms.db-wal")) == 0
-        con = sqlite3.connect(os.path.join(tmp, "waveforms.db"))
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        for _, item, fields in tracks_12:
-            con.execute("DELETE FROM Waveforms WHERE ItemId = ?", (item.replace("-", ""),))
-            date, size = stamps[item]
-            with open(os.path.join(tmp, item.replace("-", "") + ".json"), "w") as f:
-                json.dump({"DateModified": date, "Size": size, "SampleDuration": 0.1, **fields}, f)
-        con.commit()
-        con.close()
-        docker("cp", f"{tmp}/.", f"{NAME}:{DATA_DIR}/")
-    docker("start", NAME)
-    wait_for("the server again", lambda: isinstance(info := api("GET", "/System/Info/Public"), dict) and info.get("StartupWizardCompleted"))
-    return clean
-
-
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-plugin", action="store_true", help="RED run: same checks, no plugin")
@@ -382,29 +352,12 @@ def main() -> int:
         check(auto is not None and auto["Status"] == "Completed" and len(samples_of(token, ids[QUOTED])) == 40,
               f"the library scan ran the waveform task by itself (got {auto and auto['Status']})")
 
-        # LOUD as 1.1 left it (peaks only: analysed again for its loudness); REMOVED as 1.2 left
-        # it (peaks and loudness: these exact made-up values must come back from the database).
-        planted = {"Samples": [0.123] * 20, "LoudnessWindowDuration": 0.4, "Loudness": [-33.3] * 20}
-        before, status, clean = [], None, False
-        if auto is not None:  # without the plugin there is no database to downgrade
-            clean = downgrade_to_12([(f"{ALBUM}/{LOUD}", ids[LOUD], {"Samples": [0.111, 0.222]}),
-                                     (f"{ALBUM}/{REMOVED}", ids[REMOVED], planted)])
-            before = samples_of(token, ids[LOUD])
-            status, _ = loudness(token, ids[LOUD])
-        check(clean, "the stopped server left no write-ahead log to replay")
-        check(before == [0.111, 0.222] and status == 404,
-              f"after an upgrade from 1.2, its waveform file is served, with no loudness yet (got {before[:3]}, {status})")
 
         result = run_task(token)
         print("task result:", result)
         files = data_files()
-        aside = set(docker("exec", NAME, "sh", "-c", f'ls -1 "{DATA_DIR}/imported-from-1.2" 2>/dev/null || true').split())
-        check("waveforms.db" in files and not any(f.endswith(".json") for f in files)
-              and aside == {ids[LOUD].replace("-", "") + ".json", ids[REMOVED].replace("-", "") + ".json"},
-              f"after the run, one database, the 1.2 files moved to imported-from-1.2/ (got {sorted(files)[:6]}, {sorted(aside)})")
-        kept = (samples_of(token, ids[REMOVED]), loudness_of(token, ids[REMOVED]))
-        check(kept == (planted["Samples"], planted["Loudness"]),
-              f"a 1.2 file with loudness is moved into the database as it is, not analysed again (got {kept[0][:2]}, {kept[1][:2]})")
+        check("waveforms.db" in files and not any(f.endswith(".json") for f in files),
+              f"one database, no file per track (got {sorted(files)[:6]})")
         check(BROKEN in ids and result is not None and result["Status"] == "Completed",
               f"the task completes despite the broken file (listed: {BROKEN in ids}, got {result and result['Status']})")
         summary = [line for line in server_log() if "waveform" in line.lower()]

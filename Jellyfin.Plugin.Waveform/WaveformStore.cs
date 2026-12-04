@@ -13,15 +13,10 @@ namespace Jellyfin.Plugin.Waveform;
 /// <remarks>
 /// Jellyfin's own database takes no tables from plugins, so the plugin keeps its own file, as
 /// Jellyfin's Playback Reporting plugin does. It uses the server's own Microsoft.Data.Sqlite.
-/// Versions 1.1 and 1.2 kept one JSON file per track: such a file is still served until
-/// <see cref="ImportLegacyFiles"/> moves it into the database (and the file into
-/// <c>imported-from-1.2/</c>, so going back to 1.2 is moving them back).
 /// </remarks>
 public sealed class WaveformStore
 {
     private const string DatabaseName = "waveforms.db";
-    private const string ImportedFolder = "imported-from-1.2";
-    private const int ImportBatch = 500;
 
     private readonly string _directory;
     private readonly int _decimals;
@@ -61,11 +56,6 @@ public sealed class WaveformStore
     /// <summary>Gets the database file.</summary>
     public string DatabasePath => Path.Combine(_directory, DatabaseName);
 
-    /// <summary>Gives the file in which versions 1.1 and 1.2 kept an item's waveform.</summary>
-    /// <param name="itemId">The item.</param>
-    /// <returns>The file's path.</returns>
-    public string LegacyPathOf(Guid itemId) => Path.Combine(_directory, itemId.ToString("N") + ".json");
-
     /// <summary>Reads an item's waveform, if it was computed from the file as it is now.</summary>
     /// <param name="itemId">The item.</param>
     /// <param name="source">The stamp of the item's file now, or <c>null</c> if it is gone.</param>
@@ -84,11 +74,10 @@ public sealed class WaveformStore
         }
         catch (Exception e) when (e is SqliteException or JsonException)
         {
-            // A damaged database: no waveform, as for a damaged file; the task sets it aside.
+            // A damaged database: no waveform; the task sets it aside.
             waveform = null;
         }
 
-        waveform ??= ReadLegacy(LegacyPathOf(itemId), out _);
         return waveform is not null && IsCurrent(waveform, source) ? waveform : null;
     }
 
@@ -171,67 +160,6 @@ public sealed class WaveformStore
         });
     }
 
-    /// <summary>
-    /// Moves the files of versions 1.1 and 1.2 into the database, as they are (a stale one is
-    /// redone by the task like any other), then each file into <c>imported-from-1.2/</c>, once
-    /// its batch is committed. A damaged file goes there too; a half-written one is deleted; one
-    /// that cannot be read now stays for the next run. Other files are left alone.
-    /// </summary>
-    /// <returns>How many waveforms were imported.</returns>
-    public int ImportLegacyFiles()
-    {
-        if (!Directory.Exists(_directory))
-        {
-            return 0;
-        }
-
-        foreach (var tmp in Directory.EnumerateFiles(_directory, "*.json.tmp"))
-        {
-            File.Delete(tmp);
-        }
-
-        var files = Directory.EnumerateFiles(_directory).Where(f => IsLegacyName(Path.GetFileName(f))).ToList();
-        if (files.Count == 0)
-        {
-            return 0;
-        }
-
-        var imported = 0;
-        var aside = Path.Combine(_directory, ImportedFolder);
-        Directory.CreateDirectory(aside);
-        using var connection = Open(create: true);
-        foreach (var batch in files.Chunk(ImportBatch))
-        {
-            var done = new List<string>();
-            using (var transaction = connection.BeginTransaction())
-            {
-                foreach (var file in batch)
-                {
-                    var waveform = ReadLegacy(file, out var unreadable);
-                    if (waveform is not null)
-                    {
-                        Insert(connection, transaction, Guid.ParseExact(Path.GetFileNameWithoutExtension(file), "N"), waveform);
-                        imported++;
-                    }
-
-                    if (!unreadable)
-                    {
-                        done.Add(file);
-                    }
-                }
-
-                transaction.Commit();
-            }
-
-            foreach (var file in done)
-            {
-                File.Move(file, Path.Combine(aside, Path.GetFileName(file)), overwrite: true);
-            }
-        }
-
-        return imported;
-    }
-
     /// <summary>Deletes the waveform of every item not listed.</summary>
     /// <param name="itemIds">The items whose waveforms stay.</param>
     public void Prune(IEnumerable<Guid> itemIds)
@@ -265,19 +193,6 @@ public sealed class WaveformStore
 
             transaction.Commit();
         }
-
-        if (Directory.Exists(_directory))
-        {
-            foreach (var file in Directory.EnumerateFiles(_directory))
-            {
-                var name = Path.GetFileName(file);
-                if (name.EndsWith(".json.tmp", StringComparison.Ordinal)
-                    || (IsLegacyName(name) && !keep.Contains(Path.GetFileNameWithoutExtension(name))))
-                {
-                    File.Delete(file);
-                }
-            }
-        }
     }
 
     /// <summary>Deletes an item's waveform, if there is one.</summary>
@@ -292,47 +207,9 @@ public sealed class WaveformStore
             command.Parameters.AddWithValue("$id", Key(itemId));
             command.ExecuteNonQuery();
         }
-
-        var legacy = LegacyPathOf(itemId);
-        if (File.Exists(legacy))
-        {
-            File.Delete(legacy);
-        }
     }
 
     private static string Key(Guid itemId) => itemId.ToString("N");
-
-    private static bool IsLegacyName(string name)
-        => name.EndsWith(".json", StringComparison.Ordinal) && Guid.TryParseExact(Path.GetFileNameWithoutExtension(name), "N", out _);
-
-    /// <summary>Reads a file of version 1.1 or 1.2.</summary>
-    /// <param name="path">The file.</param>
-    /// <param name="unreadable">Set when it exists but could not be read now (not when it is damaged).</param>
-    /// <returns>The waveform, or <c>null</c> if there is none or it is damaged.</returns>
-    private static StoredWaveform? ReadLegacy(string path, out bool unreadable)
-    {
-        unreadable = false;
-        if (!File.Exists(path))
-        {
-            return null;
-        }
-
-        try
-        {
-            var waveform = JsonSerializer.Deserialize<StoredWaveform>(File.ReadAllBytes(path));
-            return waveform?.Samples is null ? null : waveform;
-        }
-        catch (JsonException)
-        {
-            // A damaged file: the task will analyse the track again.
-            return null;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            unreadable = true;
-            return null;
-        }
-    }
 
     private static void Insert(SqliteConnection connection, SqliteTransaction? transaction, Guid itemId, StoredWaveform waveform)
     {

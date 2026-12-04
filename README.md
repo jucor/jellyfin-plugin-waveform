@@ -114,12 +114,9 @@ cannot collide with them.
   check reads the stamps only, not the samples. Jellyfin's own database takes no tables from
   plugins, so the plugin keeps its own file, as Jellyfin's Playback Reporting plugin does; it
   uses the server's own Microsoft.Data.Sqlite, so nothing is bundled.
-- Versions 1.1 and 1.2 kept one JSON file per track in the same folder. After an upgrade those
-  files are still served until the task's first run, after the next library scan or at its next
-  scheduled time (or run it by hand), which moves them into the database, in batches, and the
-  files into `imported-from-1.2/`. A waveform without loudness is then analysed again for it (a
-  whole library's worth of work, once). **To go back to 1.2**, move those files back into the
-  plugin's data folder before installing it; delete the folder once you are happy with 1.3.
+- Versions 1.1 and 1.2 kept one JSON file per track in the same folder. Version 1.3.0.0 moved
+  them into the database once; from 1.3.1.0 they are no longer read, so upgrade from 1.2 through
+  1.3.0.0 (or let 1.3.1.0 analyse the library afresh).
 - A damaged database (SQLite reports it corrupt, or not a database) is renamed
   `waveforms.db.damaged-<time>` by the next run, which starts a new one: only computed data is
   lost, and computed again. One deleted while the server runs is created again. A database that
@@ -166,7 +163,7 @@ installed locally:
 ```bash
 tools/mac.sh test              # unit tests, .NET 10 SDK container
 tools/mac.sh build             # Release DLL + meta.json -> dist/
-tools/mac.sh e2e               # scratch Jellyfin 12.3 container, 39 checks (40 with --extra-track)
+tools/mac.sh e2e               # scratch Jellyfin 12.3 container, 36 checks (37 with --extra-track)
 tools/mac.sh e2e --no-plugin   # the same checks without the plugin: must fail
 tools/mac.sh e2e --extra-track /path/on/the/mac/track.mp3   # also time the task on a real file
 ```
@@ -181,16 +178,15 @@ coefficients at 48 kHz, EBU Tech 3341's 1 kHz calibration tone at 48 and 44.1 kH
 position and edges, channel weights, silence, damaged samples, one value per slice), the AU
 reader, the ffmpeg command (with a stand-in ffmpeg script: arguments as received, priority,
 failure, timeout, cancellation), the store (one database, rounding, staleness, the stamp-only
-check, files from 1.1 and 1.2 served then imported), the task (order by recent plays then newest,
-import before checking), the post-scan hook, the clean-up, the endpoints' 404 cases and
+check, a damaged or deleted database), the task (order by recent plays then newest, tracks added
+during a run, a store that cannot write, a damaged database set aside), the post-scan hook, the clean-up, the endpoints' 404 cases and
 `/Waveform/Info`.
 
 `e2e/run_e2e.py` generates a small music library with known loud and quiet sections (an MP3,
 a FLAC whose name has spaces, both quotes and a colon, a mono FLAC, a stereo FLAC with a louder
 right channel, a file that is not audio, a K-weighting test and a 5.1 file) and checks: that the
 scan building the library runs the task by itself; `/Waveform/Info` (both casings, for a user
-who sees no track, 401 without a token); an upgrade from 1.2 (server stopped, one track's row
-swapped for a 1.2 JSON file: served, then moved into the database by the next run); sample
+who sees no track, 401 without a token); one database and no file per track; sample
 counts, levels, both casings; the loudness of every track against the image's own ffmpeg
 `ebur128` (to 0.1 LU, real music too with `--extra-track`); 404 for an unknown id, an album and
 a user without access to the library, 401 without a token; re-analysis after a file changes;
@@ -203,9 +199,9 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_1.3.0.0/` on the server and copy
+2. Create `<config>/plugins/Waveform_1.3.1.0/` on the server and copy
    `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of any older
-   version (`Waveform_1.2.0.0/`), so the server does not load two.
+   version (`Waveform_1.3.0.0/`), so the server does not load two.
 3. Restart Jellyfin. The plugin shows as **Waveform** under Dashboard → Plugins, and the task
    under Scheduled Tasks → Library.
 

@@ -72,12 +72,6 @@ public class WaveformTask : IScheduledTask
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         var clock = Stopwatch.StartNew();
-        var imported = _store.ImportLegacyFiles();
-        if (imported > 0)
-        {
-            _logger.LogInformation("Moved {Imported} waveforms from version 1.2's files into the database", imported);
-        }
-
         // Rounds: a library scan that ends while a long run goes on cannot queue another run
         // (Jellyfin drops a queued task that is still running), so before ending, the run looks
         // at the library again for tracks added meanwhile. A track tried once is not tried again

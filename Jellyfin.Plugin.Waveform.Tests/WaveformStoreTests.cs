@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Linq;
-using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
@@ -28,22 +27,6 @@ public sealed class WaveformStoreTests : IDisposable
 
     private WaveformStore Store(double slice = Slice, double window = Window, int loudnessDecimals = 1)
         => new(_dir, slice, Decimals, window, loudnessDecimals);
-
-    /// <summary>A file as versions 1.1 and 1.2 kept it: one JSON per track, named after its id.</summary>
-    private string Legacy(Guid itemId, FileStamp source, double[] samples, double[]? loudness = null, double? window = Window)
-    {
-        var path = Path.Combine(_dir, itemId.ToString("N") + ".json");
-        File.WriteAllText(path, JsonSerializer.Serialize(new StoredWaveform
-        {
-            DateModified = source.DateModified,
-            Size = source.Size,
-            SampleDuration = Slice,
-            Samples = samples,
-            LoudnessWindowDuration = loudness is null ? null : window,
-            Loudness = loudness,
-        }));
-        return path;
-    }
 
     private string[] Files() => Directory.GetFiles(_dir).Select(Path.GetFileName).Order().ToArray()!;
 
@@ -218,54 +201,6 @@ public sealed class WaveformStoreTests : IDisposable
     }
 
     [Fact]
-    public void AFileFromAnEarlierVersionIsServedUntilImported()
-    {
-        // Between the upgrade and the task's next run, the peaks must not disappear.
-        Legacy(Item, Source, new[] { 0.3, 0.7 });
-        Assert.Equal(new[] { 0.3, 0.7 }, Store().ReadCurrent(Item, Source)?.Samples);
-        Assert.Null(Store().ReadCurrent(Item, Source with { Size = 1 }));
-    }
-
-    [Fact]
-    public void ImportMovesEarlierFilesIntoTheDatabase()
-    {
-        Legacy(Item, Source, new[] { 0.3, 0.7 }, new[] { -12.5, -10.3 });
-        Legacy(Other, Source, new[] { 0.4 });
-        File.WriteAllText(Path.Combine(_dir, "deadbeef000040008000000000000000.json"), "{\"DateModified\":\"20");
-        File.WriteAllText(Path.Combine(_dir, Other.ToString("N") + ".json.tmp"), "{\"Si");
-        File.WriteAllText(Path.Combine(_dir, "notes.txt"), "not ours to delete");
-
-        var imported = Store().ImportLegacyFiles();
-
-        Assert.Equal(2, imported);
-        Assert.Equal(new[] { "notes.txt", "waveforms.db" }, Files().Where(f => !f.StartsWith("waveforms.db-", StringComparison.Ordinal)));
-        // Kept aside, not deleted: going back to 1.2 is moving them back, not hours of analysis.
-        Assert.Equal(
-            new[] { Item.ToString("N") + ".json", Other.ToString("N") + ".json", "deadbeef000040008000000000000000.json" }.Order(),
-            Directory.GetFiles(Path.Combine(_dir, "imported-from-1.2")).Select(Path.GetFileName).Order());
-        var waveform = Store().ReadCurrent(Item, Source);
-        Assert.Equal(new[] { 0.3, 0.7 }, waveform?.Samples);
-        Assert.Equal(new[] { -12.5, -10.3 }, waveform?.Loudness);
-        Assert.True(Store().HasCurrentLoudness(waveform!), "the imported loudness is not served");
-        Assert.Equal(new[] { 0.4 }, Store().ReadCurrent(Other, Source)?.Samples);
-        Assert.Equal(0, Store().ImportLegacyFiles());
-    }
-
-    [Fact]
-    public void ADamagedEarlierFileIsNoWaveformRatherThanAnError()
-    {
-        File.WriteAllText(Path.Combine(_dir, Item.ToString("N") + ".json"), "{\"DateModified\":\"2025-07-14T09:08:07.1234567Z\",\"Si");
-        File.WriteAllText(
-            Path.Combine(_dir, Other.ToString("N") + ".json"),
-            "{\"DateModified\":\"2025-07-14T09:08:07.1234567Z\",\"Size\":4812345,\"SampleDuration\":0.25,\"Samples\":null}");
-        StoredWaveform? first = null, second = null;
-        Assert.Null(Record.Exception(() => first = Store().ReadCurrent(Item, Source)));
-        Assert.Null(Record.Exception(() => second = Store().ReadCurrent(Other, Source)));
-        Assert.Null(first);
-        Assert.Null(second);
-    }
-
-    [Fact]
     public void CreatesItsFolderOnTheFirstWrite()
     {
         var store = new WaveformStore(Path.Combine(_dir, "not", "yet"), Slice, Decimals);
@@ -283,14 +218,13 @@ public sealed class WaveformStoreTests : IDisposable
     }
 
     [Fact]
-    public void DeleteRemovesTheTrackWhereverItIsKept()
+    public void DeleteRemovesTheTrack()
     {
         Store().Write(Item, Source, new[] { 0.25 });
-        var legacy = Legacy(Other, Source, new[] { 0.5 });
+        Store().Write(Other, Source, new[] { 0.5 });
         Store().Delete(Item);
-        Store().Delete(Other);
         Assert.Null(Store().ReadCurrent(Item, Source));
-        Assert.False(File.Exists(legacy), "the earlier file is still there");
+        Assert.NotNull(Store().ReadCurrent(Other, Source));
     }
 
     [Fact]
@@ -303,17 +237,14 @@ public sealed class WaveformStoreTests : IDisposable
     [Fact]
     public void PruneKeepsListedItemsAndDeletesTheRest()
     {
-        var gone = Guid.Parse("2f2f2f2f-0000-4000-8000-123456789abc");
         Store().Write(Item, Source, new[] { 0.25 });
         Store().Write(Other, Source, new[] { 0.5 });
-        var legacy = Legacy(gone, Source, new[] { 0.6 });
         File.WriteAllText(Path.Combine(_dir, "notes.txt"), "not ours to delete");
 
         Store().Prune(new[] { Item });
 
         Assert.NotNull(Store().ReadCurrent(Item, Source));
         Assert.Null(Store().ReadCurrent(Other, Source));
-        Assert.False(File.Exists(legacy), "the earlier file of a removed track is still there");
         Assert.True(File.Exists(Path.Combine(_dir, "notes.txt")), "a file not ours was deleted");
     }
 
