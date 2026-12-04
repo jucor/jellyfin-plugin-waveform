@@ -29,7 +29,11 @@ public sealed class WaveformCleanupTests : IDisposable
         _store.Write(Kept, Source, new[] { 0.6 });
     }
 
-    public void Dispose() => Directory.Delete(_dir, true);
+    public void Dispose()
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        Directory.Delete(_dir, true);
+    }
 
     private void Remove(Guid id) =>
         _library.Raise(l => l.ItemRemoved += null, _library.Object, new ItemChangeEventArgs { Item = new Audio { Id = id } });
@@ -40,8 +44,8 @@ public sealed class WaveformCleanupTests : IDisposable
         await _cleanup.StartAsync(CancellationToken.None);
         Remove(Removed);
 
-        Assert.False(File.Exists(_store.PathOf(Removed)), "the removed track's waveform is still there");
-        Assert.True(File.Exists(_store.PathOf(Kept)), "another track's waveform was deleted");
+        Assert.Null(_store.ReadCurrent(Removed, Source));
+        Assert.NotNull(_store.ReadCurrent(Kept, Source));
     }
 
     [Fact]
@@ -58,6 +62,6 @@ public sealed class WaveformCleanupTests : IDisposable
         await _cleanup.StopAsync(CancellationToken.None);
         Remove(Removed);
 
-        Assert.True(File.Exists(_store.PathOf(Removed)), "deleted after the service stopped");
+        Assert.NotNull(_store.ReadCurrent(Removed, Source));
     }
 }

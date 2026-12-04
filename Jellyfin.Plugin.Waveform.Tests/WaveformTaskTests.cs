@@ -4,11 +4,14 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Text.Json;
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Globalization;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
@@ -22,6 +25,8 @@ public sealed class WaveformTaskTests : IDisposable
     private readonly string _ffmpegLog;
     private readonly WaveformStore _store;
     private readonly Mock<ILibraryManager> _library = new();
+    private readonly Mock<IUserManager> _users = new();
+    private readonly Mock<IUserDataManager> _userData = new();
     private readonly List<double> _progress = new();
     private InternalItemsQuery? _query;
 
@@ -45,30 +50,56 @@ public sealed class WaveformTaskTests : IDisposable
 
     private string Script { get; }
 
-    public void Dispose() => Directory.Delete(_dir, true);
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        Directory.Delete(_dir, true);
+    }
 
-    private Audio Track(string name)
+    private Audio Track(string name, int addedDaysAgo = 100)
     {
         var path = Path.Combine(_dir, name);
         File.WriteAllBytes(path, new byte[100 + name.Length]);
-        return new Audio { Id = Guid.NewGuid(), Path = path };
+        // A fixed date: equal ones must keep the library's order.
+        return new Audio { Id = Guid.NewGuid(), Path = path, DateCreated = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddDays(-addedDaysAgo) };
+    }
+
+    /// <summary>A user who played these tracks, each so many hours ago.</summary>
+    private User Listener(string name, params (Audio Track, double HoursAgo)[] plays)
+    {
+        var user = new User(name, "Default", "Default");
+        _library.Setup(l => l.GetItemList(It.Is<InternalItemsQuery>(q => q.User == user && q.IsPlayed == true)))
+            .Returns(plays.Select(p => (BaseItem)p.Track).ToList());
+        foreach (var (track, hoursAgo) in plays)
+        {
+            _userData.Setup(d => d.GetUserData(user, track))
+                .Returns(new UserItemData { Key = track.Id.ToString(), Played = true, PlayCount = 1, LastPlayedDate = DateTime.UtcNow.AddHours(-hoursAgo) });
+        }
+
+        return user;
     }
 
     private string[] Analysed() => File.Exists(_ffmpegLog) ? File.ReadAllLines(_ffmpegLog) : Array.Empty<string>();
 
-    private Task Run(CancellationToken cancellationToken, params BaseItem[] tracks)
+    private Task Run(CancellationToken cancellationToken, params BaseItem[] tracks) => Run(cancellationToken, Array.Empty<User>(), tracks);
+
+    private Task Run(CancellationToken cancellationToken, User[] users, params BaseItem[] tracks)
     {
-        _library.Setup(l => l.GetItemList(It.IsAny<InternalItemsQuery>()))
+        _library.Setup(l => l.GetItemList(It.Is<InternalItemsQuery>(q => q.User == null)))
             .Callback<InternalItemsQuery>(q => _query = q)
             .Returns(tracks);
-        var task = new WaveformTask(
-            _library.Object,
-            _store,
-            TestAudio.FakeFfmpeg(_dir, Script, TimeSpan.FromSeconds(30)),
-            Mock.Of<ILocalizationManager>(),
-            NullLogger<WaveformTask>.Instance);
-        return task.ExecuteAsync(new Recorder(_progress), cancellationToken);
+        _users.Setup(u => u.GetUsers()).Returns(users);
+        return NewTask().ExecuteAsync(new Recorder(_progress), cancellationToken);
     }
+
+    private WaveformTask NewTask() => new(
+        _library.Object,
+        _store,
+        TestAudio.FakeFfmpeg(_dir, Script, TimeSpan.FromSeconds(30)),
+        _users.Object,
+        _userData.Object,
+        Mock.Of<ILocalizationManager>(),
+        NullLogger<WaveformTask>.Instance);
 
     private IReadOnlyList<double>? Samples(BaseItem track) => _store.ReadCurrent(track.Id, FileStamp.Of(track.Path))?.Samples;
 
@@ -146,8 +177,8 @@ public sealed class WaveformTaskTests : IDisposable
 
         await Run(CancellationToken.None, kept);
 
-        Assert.False(File.Exists(_store.PathOf(removed)), "the waveform of a track no longer in the library is still there");
-        Assert.True(File.Exists(_store.PathOf(kept.Id)), "the listed track has no waveform");
+        Assert.Null(_store.ReadCurrent(removed, FileStamp.Of(kept.Path)));
+        Assert.NotNull(Samples(kept));
     }
 
     [Fact]
@@ -160,6 +191,95 @@ public sealed class WaveformTaskTests : IDisposable
         await Run(CancellationToken.None, gone, good);
 
         Assert.Equal(new[] { good.Path }, Analysed());
+    }
+
+    [Fact]
+    public async Task TracksPlayedMostRecentlyComeFirstThenTheNewestAdded()
+    {
+        // A first pass over a whole library takes hours: what is played gets its waveform first.
+        // The latest play by anyone counts: alice played "both" 30 h ago, bob 3 h ago, so it
+        // comes before what alice alone played 10 h ago (first user, last user or earliest play
+        // would all order these differently).
+        var old = Track("old.flac", addedDaysAgo: 300);
+        var playedLastWeek = Track("last-week.flac", addedDaysAgo: 200);
+        var playedByBoth = Track("both.flac", addedDaysAgo: 250);
+        var playedTenHoursAgo = Track("ten-hours.flac", addedDaysAgo: 260);
+        var addedYesterday = Track("yesterday.flac", addedDaysAgo: 1);
+        var alice = Listener("alice", (playedLastWeek, 24 * 7), (playedByBoth, 30), (playedTenHoursAgo, 10));
+        var bob = Listener("bob", (playedByBoth, 3), (playedLastWeek, 24 * 8));
+
+        await Run(CancellationToken.None, new[] { alice, bob }, old, playedLastWeek, addedYesterday, playedTenHoursAgo, playedByBoth);
+
+        Assert.Equal(new[] { playedByBoth.Path, playedTenHoursAgo.Path, playedLastWeek.Path, addedYesterday.Path, old.Path }, Analysed());
+    }
+
+    [Fact]
+    public async Task TracksAddedDuringARunAreDoneBeforeItEnds()
+    {
+        // A scan that ends during a long run cannot queue another (Jellyfin drops it), so the run
+        // looks at the library again before it ends.
+        var first = Track("first.flac");
+        var added = Track("added.flac");
+        _library.SetupSequence(l => l.GetItemList(It.Is<InternalItemsQuery>(q => q.User == null)))
+            .Returns(new BaseItem[] { first })
+            .Returns(new BaseItem[] { first, added })
+            .Returns(new BaseItem[] { first, added });
+        _users.Setup(u => u.GetUsers()).Returns(Array.Empty<User>());
+
+        await NewTask().ExecuteAsync(new Recorder(_progress), CancellationToken.None);
+
+        Assert.Equal(new[] { first.Path, added.Path }, Analysed());
+        Assert.NotNull(Loudness(added));
+    }
+
+    [Fact]
+    public async Task AStoreThatCannotWriteStopsTheRun()
+    {
+        // Rather than decode the whole library for nothing.
+        Directory.CreateDirectory(Path.Combine(_dir, "waveforms", "waveforms.db"));
+
+        await Assert.ThrowsAnyAsync<SqliteException>(() => Run(CancellationToken.None, Track("one.flac"), Track("two.flac")));
+
+        Assert.Single(Analysed());
+    }
+
+    [Fact]
+    public async Task ADamagedDatabaseIsSetAsideAndTheRunGoesOn()
+    {
+        Directory.CreateDirectory(Path.Combine(_dir, "waveforms"));
+        File.WriteAllText(Path.Combine(_dir, "waveforms", "waveforms.db"), "not a database, but quite long enough to be read as one: " + new string('x', 200));
+        var track = Track("one.flac");
+
+        await Run(CancellationToken.None, track);
+
+        Assert.Equal(new[] { track.Path }, Analysed());
+        Assert.NotNull(Loudness(track));
+        Assert.Single(Directory.GetFiles(Path.Combine(_dir, "waveforms"), "waveforms.db.damaged-*"));
+    }
+
+    [Fact]
+    public async Task FilesFromAnEarlierVersionAreImportedNotAnalysedAgain()
+    {
+        var kept = Track("kept.flac");
+        var stamp = FileStamp.Of(kept.Path)!;
+        var legacy = Path.Combine(_dir, "waveforms", kept.Id.ToString("N") + ".json");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+        File.WriteAllText(legacy, JsonSerializer.Serialize(new StoredWaveform
+        {
+            DateModified = stamp.DateModified,
+            Size = stamp.Size,
+            SampleDuration = 0.2,
+            Samples = new[] { 0.9 },
+            LoudnessWindowDuration = 0.4,
+            Loudness = new[] { -9.0 },
+        }));
+
+        await Run(CancellationToken.None, kept);
+
+        Assert.Empty(Analysed());
+        Assert.False(File.Exists(legacy), "the earlier file is still there");
+        Assert.Equal(new[] { 0.9 }, Samples(kept));
+        Assert.Equal(new[] { -9.0 }, Loudness(kept));
     }
 
     [Fact]

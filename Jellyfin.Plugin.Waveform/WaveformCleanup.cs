@@ -50,7 +50,7 @@ public sealed class WaveformCleanup : IHostedService
         {
             _store.Delete(e.Item.Id);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
         {
             _logger.LogWarning(ex, "Could not delete the waveform of removed item {ItemId}", e.Item.Id);
         }

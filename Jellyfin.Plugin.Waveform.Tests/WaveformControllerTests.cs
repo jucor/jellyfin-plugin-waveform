@@ -37,7 +37,11 @@ public sealed class WaveformControllerTests : IDisposable
         File.WriteAllBytes(_file, new byte[321]);
     }
 
-    public void Dispose() => Directory.Delete(_dir, true);
+    public void Dispose()
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        Directory.Delete(_dir, true);
+    }
 
     /// <summary>The item exists and only Alice may see it, as the library manager decides.</summary>
     private void Library(BaseItem item)

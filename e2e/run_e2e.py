@@ -4,19 +4,23 @@ Builds a small music library of generated tracks with known loud and quiet secti
 named with spaces, both quotes and a colon, one mono, one stereo with a louder right
 channel, one that is not audio at all), installs the plugin, runs its scheduled task through
 the API, and checks GET /Waveform/Info, GET /Waveform/{itemId} and GET /Waveform/{itemId}/Loudness:
-  - Info answers 200 {SampleDuration: 0.1, LoudnessWindowDuration: 0.4} to any signed-in user,
-    even before the task ran (a server without the plugin answers 404: that is how a client tells);
+  - the library scan runs the task by itself;
+  - Info answers 200 {SampleDuration: 0.1, LoudnessWindowDuration: 0.4} to any signed-in user
+    (a server without the plugin answers 404: that is how a client tells);
   - the loudness equals what the image's own ffmpeg ebur128 filter reports as momentary
     loudness (M) for the same 0.4 s, on every track, real music included with --extra-track;
     it is K-weighted (sections at 440 Hz, 6 kHz and 25 Hz) and weighs 5.1 channels as ffmpeg does;
-  - 404 before the task has run; 200 after, with about one sample per 0.1 s;
+  - 200 with about one sample per 0.1 s;
   - loud sections high and quiet ones low; the louder channel wins; mono is not attenuated;
   - PascalCase by default, camelCase when asked with Jellyfin's profile header;
   - 404 for an unknown id, for an album, and for a user who cannot see the library;
     401 without a token;
   - the broken file is skipped and the task still completes;
   - a file changed on disk reads 404 until the task runs again, then the new waveform;
-  - a track removed from the library loses its waveform file.
+  - a track removed from the library loses its waveform;
+  - everything is kept in one SQLite database; a JSON file left by 1.2 is served until the task
+    moves it in;
+  - a track added to the library gets its waveform after the scan, with no run by hand.
 
 Run from the project root (tools/mac.sh e2e does this on the Mac, tools/local.sh e2e here):
   uv run --no-project python e2e/run_e2e.py [--no-plugin] [--keep] [--extra-track FILE]
@@ -34,6 +38,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import shutil
 import subprocess
 import sys
@@ -66,7 +71,8 @@ BROKEN = "05 Broken.mp3"
 REMOVED = "06 To be removed.flac"
 WEIGHTING = "08 Weighting.flac"
 SURROUND = "09 Surround 5.1.flac"
-EXTRA = "10 Extra"
+ADDED = "10 Added later.flac"
+EXTRA = "11 Extra"
 
 
 def tone(seconds: float, *channels: str) -> list[str]:
@@ -93,6 +99,7 @@ TRACKS = {
                "0.9*sin(2*PI*440*t)|0.15*sin(2*PI*440*t)|0.1*sin(2*PI*440*t)':s=48000:d=3:c=5.1", "-c:a", "flac"],
 }
 CHANGED = tone(2.5, "0.9", "0.9") + ["-c:a", "flac"]
+ADDED_LATER = tone(1.5, "0.35") + ["-c:a", "flac"]
 
 failures: list[str] = []
 results: list[str] = []
@@ -292,6 +299,46 @@ def data_files() -> set[str]:
     return set(docker("exec", NAME, "sh", "-c", f'ls -1 "{DATA_DIR}" 2>/dev/null || true').split())
 
 
+def stored_ids() -> set[str]:
+    """The item ids in the plugin's database, read from a copy (with its write-ahead log)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        docker("cp", f"{NAME}:{DATA_DIR}/.", tmp, check_rc=False)  # no folder without the plugin
+        db = os.path.join(tmp, "waveforms.db")
+        if not os.path.exists(db):
+            return set()
+        with sqlite3.connect(db) as con:
+            return {row[0] for row in con.execute("SELECT ItemId FROM Waveforms")}
+
+
+def downgrade_to_12(tracks_12: list[tuple[str, str, dict]]) -> bool:
+    """Leaves tracks as an upgrade from 1.2 finds them: no row in the database, a JSON file
+    stamped with the track's file as it is, holding the given fields. Done with the server
+    stopped, then restarted. Returns whether the stopped server had left a clean database (no
+    write-ahead log that would be replayed over the edited copy)."""
+    stamps = {}
+    for path, item, _ in tracks_12:
+        seconds, size = docker("exec", NAME, "stat", "-c", "%.9Y %s", path).split()
+        whole, frac = seconds.split(".")
+        stamps[item] = (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(whole))) + "." + frac[:7] + "Z", int(size))
+    docker("stop", NAME)
+    with tempfile.TemporaryDirectory() as tmp:
+        docker("cp", f"{NAME}:{DATA_DIR}/.", tmp)
+        clean = not os.path.exists(os.path.join(tmp, "waveforms.db-wal")) or os.path.getsize(os.path.join(tmp, "waveforms.db-wal")) == 0
+        con = sqlite3.connect(os.path.join(tmp, "waveforms.db"))
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for _, item, fields in tracks_12:
+            con.execute("DELETE FROM Waveforms WHERE ItemId = ?", (item.replace("-", ""),))
+            date, size = stamps[item]
+            with open(os.path.join(tmp, item.replace("-", "") + ".json"), "w") as f:
+                json.dump({"DateModified": date, "Size": size, "SampleDuration": 0.1, **fields}, f)
+        con.commit()
+        con.close()
+        docker("cp", f"{tmp}/.", f"{NAME}:{DATA_DIR}/")
+    docker("start", NAME)
+    wait_for("the server again", lambda: isinstance(info := api("GET", "/System/Info/Public"), dict) and info.get("StartupWizardCompleted"))
+    return clean
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-plugin", action="store_true", help="RED run: same checks, no plugin")
@@ -327,13 +374,37 @@ def main() -> int:
         status, _ = request("GET", "/Waveform/Info", auth=False)
         check(status == 401, f"Info: 401 without a token (got {status})")
 
-        status, _ = waveform(token, ids[LOUD])
-        check(status == 404, f"404 before the task has run (got {status})")
-        status, _ = loudness(token, ids[LOUD])
-        check(status == 404, f"loudness: 404 before the task has run (got {status})")
+        # Nobody has run the task: the scan that built the library queued it.
+        auto = None
+        if task is not None:
+            auto = wait_for("the run the scan queued", lambda: (t := api("GET", f"/ScheduledTasks/{task['Id']}", token))["State"] == "Idle"
+                            and (r := t.get("LastExecutionResult")) and r, 600)
+        check(auto is not None and auto["Status"] == "Completed" and len(samples_of(token, ids[QUOTED])) == 40,
+              f"the library scan ran the waveform task by itself (got {auto and auto['Status']})")
+
+        # LOUD as 1.1 left it (peaks only: analysed again for its loudness); REMOVED as 1.2 left
+        # it (peaks and loudness: these exact made-up values must come back from the database).
+        planted = {"Samples": [0.123] * 20, "LoudnessWindowDuration": 0.4, "Loudness": [-33.3] * 20}
+        before, status, clean = [], None, False
+        if auto is not None:  # without the plugin there is no database to downgrade
+            clean = downgrade_to_12([(f"{ALBUM}/{LOUD}", ids[LOUD], {"Samples": [0.111, 0.222]}),
+                                     (f"{ALBUM}/{REMOVED}", ids[REMOVED], planted)])
+            before = samples_of(token, ids[LOUD])
+            status, _ = loudness(token, ids[LOUD])
+        check(clean, "the stopped server left no write-ahead log to replay")
+        check(before == [0.111, 0.222] and status == 404,
+              f"after an upgrade from 1.2, its waveform file is served, with no loudness yet (got {before[:3]}, {status})")
 
         result = run_task(token)
         print("task result:", result)
+        files = data_files()
+        aside = set(docker("exec", NAME, "sh", "-c", f'ls -1 "{DATA_DIR}/imported-from-1.2" 2>/dev/null || true').split())
+        check("waveforms.db" in files and not any(f.endswith(".json") for f in files)
+              and aside == {ids[LOUD].replace("-", "") + ".json", ids[REMOVED].replace("-", "") + ".json"},
+              f"after the run, one database, the 1.2 files moved to imported-from-1.2/ (got {sorted(files)[:6]}, {sorted(aside)})")
+        kept = (samples_of(token, ids[REMOVED]), loudness_of(token, ids[REMOVED]))
+        check(kept == (planted["Samples"], planted["Loudness"]),
+              f"a 1.2 file with loudness is moved into the database as it is, not analysed again (got {kept[0][:2]}, {kept[1][:2]})")
         check(BROKEN in ids and result is not None and result["Status"] == "Completed",
               f"the task completes despite the broken file (listed: {BROKEN in ids}, got {result and result['Status']})")
         summary = [line for line in server_log() if "waveform" in line.lower()]
@@ -405,14 +476,20 @@ def main() -> int:
         ok, detail = matches_ffmpeg(loudness_of(token, ids[CHANGING]), ffmpeg_momentary(f"{ALBUM}/{CHANGING}"))
         check(ok and len(loudness_of(token, ids[CHANGING])) == 25, f"... and its loudness ({detail})")
 
-        removed = ids[REMOVED].replace("-", "") + ".json"
-        files = data_files()
-        print(f"{DATA_DIR}: {len(files)} files")
-        had = removed in files
+        removed = ids[REMOVED].replace("-", "")
+        had = removed in stored_ids()
         on_media("rm", f"{ALBUM}/{REMOVED}")
+        on_media(FFMPEG, "-nostdin", "-v", "error", *ADDED_LATER, f"{ALBUM}/{ADDED}")
         api("POST", "/Library/Refresh", token)
-        wait_for("the track to leave the library", lambda: REMOVED not in tracks(token) and scan_idle(token))
-        check(had and removed not in data_files(), f"a removed track's waveform file is deleted (was there: {had})")
+        wait_for("the library change", lambda: REMOVED not in tracks(token) and ADDED in tracks(token) and scan_idle(token))
+        check(had and removed not in stored_ids(), f"a removed track's waveform is deleted from the database (was there: {had})")
+        # Nobody runs the task here: the library scan queues it.
+        added, end = [], time.time() + 300
+        while time.time() < end and len(added) != 15:  # not wait_for: without the plugin this must fail, not stop
+            added = samples_of(token, tracks(token).get(ADDED, "none"))
+            time.sleep(0 if len(added) == 15 else 3)
+        check(between(added, 0.34, 0.36) and len(loudness_of(token, tracks(token).get(ADDED, "none"))) == 15,
+              f"a track added to the library is analysed after the scan, with no run by hand (got {len(added)}: {added[:2]})")
 
         if args.extra_track:
             extra = samples_of(token, ids[names[-1]])

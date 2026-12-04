@@ -50,8 +50,8 @@ LLM-developed projects to say.
   breakdown. Turning it into a height on screen is left to the app.
 - **404** in the same cases as the waveform, and for a track analysed by version 1.1 until the
   task has run again (its peaks are still served meanwhile).
-- About 5 bytes a value, about 15 KB for 5 minutes; the file the plugin keeps per track holds
-  both, so it is about twice the size it was in 1.1.
+- About 5 bytes a value, about 15 KB for 5 minutes, kept next to the peaks in the plugin's
+  database.
 
 `GET /Waveform/Info`, for signed-in users, always answers 200, before any track is analysed and
 whatever the user may see:
@@ -73,9 +73,17 @@ cannot collide with them.
 ## How it works
 
 - A scheduled task, **Compute audio waveforms** (Dashboard → Scheduled Tasks → Library), runs
-  every 24 hours, or on demand from the dashboard. A fresh install runs it an hour after the
-  server starts (Jellyfin's rule for interval tasks that never ran). It goes through every
-  audio track one at a time and skips those whose waveform is up to date.
+  every 24 hours, or on demand from the dashboard; its schedule is edited there like any other
+  task's. A fresh install runs it an hour after the server starts (Jellyfin's rule for interval
+  tasks that never ran). **It is also queued after every library scan** (an
+  `ILibraryPostScanTask`), so a track added to the library is analysed minutes later rather than
+  at the next scheduled run. Jellyfin starts a queued task at once if it is idle, but drops the
+  request if it is still running, so a run looks at the library again before it ends and also
+  does the tracks added meanwhile. Clearing the task's triggers in the dashboard therefore does
+  not stop it: scans still queue it. Each run checks every audio track's stamp and analyses
+  those whose waveform or loudness is missing or out of date, one at a time: **the ones played
+  most recently, by any user, first, then the others newest added first**, so a first pass over
+  a library (hours) does what is being listened to before the rest.
 - For each other track it runs Jellyfin's own ffmpeg (`IMediaEncoder.EncoderPath`) at below
   normal priority, the file path passed as a single argument
   (`ProcessStartInfo.ArgumentList`), decoding the first audio stream to 32-bit float
@@ -99,13 +107,24 @@ cannot collide with them.
   are multiples of 10, which is every common one.
 - A track that fails (undecodable file, timeout) is logged and skipped; the task carries on and
   tries it again next time.
-- Each waveform is a JSON file in the plugin's data folder,
-  `<config>/plugins/Jellyfin.Plugin.Waveform/<itemId>.json`, never next to the media. It records
-  the source file's modification time and size and the slice length: if any of them no longer
-  matches, the endpoint answers 404 and the next run redoes the track. The loudness and its window
-  length are kept in the same file; a file from version 1.1, which has none, keeps serving its
-  peaks, and the next run redoes the track for its loudness (a whole library's worth of work, once).
-- When a track leaves the library, its file is deleted. Each complete run also deletes the files
+- Everything is kept in **one SQLite database**, `<config>/plugins/Jellyfin.Plugin.Waveform/waveforms.db`,
+  never next to the media: one row per track, with the source file's modification time and size,
+  the slice length, the peaks, and the loudness with its window length. If the stamp or a
+  length no longer matches, the endpoint answers 404 and the next run redoes the track; the
+  check reads the stamps only, not the samples. Jellyfin's own database takes no tables from
+  plugins, so the plugin keeps its own file, as Jellyfin's Playback Reporting plugin does; it
+  uses the server's own Microsoft.Data.Sqlite, so nothing is bundled.
+- Versions 1.1 and 1.2 kept one JSON file per track in the same folder. After an upgrade those
+  files are still served until the task's first run, after the next library scan or at its next
+  scheduled time (or run it by hand), which moves them into the database, in batches, and the
+  files into `imported-from-1.2/`. A waveform without loudness is then analysed again for it (a
+  whole library's worth of work, once). **To go back to 1.2**, move those files back into the
+  plugin's data folder before installing it; delete the folder once you are happy with 1.3.
+- A damaged database (SQLite reports it corrupt, or not a database) is renamed
+  `waveforms.db.damaged-<time>` by the next run, which starts a new one: only computed data is
+  lost, and computed again. One deleted while the server runs is created again. A database that
+  cannot be written stops the run, rather than letting it decode the whole library for nothing.
+- When a track leaves the library, its waveform is deleted. Each complete run also deletes those
   of tracks no longer in the library (removed while the plugin was off, or during the run).
 
 ## Speed
@@ -147,7 +166,7 @@ installed locally:
 ```bash
 tools/mac.sh test              # unit tests, .NET 10 SDK container
 tools/mac.sh build             # Release DLL + meta.json -> dist/
-tools/mac.sh e2e               # scratch Jellyfin 12.3 container, 36 checks
+tools/mac.sh e2e               # scratch Jellyfin 12.3 container, 39 checks (40 with --extra-track)
 tools/mac.sh e2e --no-plugin   # the same checks without the plugin: must fail
 tools/mac.sh e2e --extra-track /path/on/the/mac/track.mp3   # also time the task on a real file
 ```
@@ -161,17 +180,22 @@ The unit tests cover the peak computation, the loudness computation (BS.1770's t
 coefficients at 48 kHz, EBU Tech 3341's 1 kHz calibration tone at 48 and 44.1 kHz, the window's
 position and edges, channel weights, silence, damaged samples, one value per slice), the AU
 reader, the ffmpeg command (with a stand-in ffmpeg script: arguments as received, priority,
-failure, timeout, cancellation), the store (file format, rounding, staleness, files from 1.1),
-the task, the clean-up, the endpoints' 404 cases and `/Waveform/Info`.
+failure, timeout, cancellation), the store (one database, rounding, staleness, the stamp-only
+check, files from 1.1 and 1.2 served then imported), the task (order by recent plays then newest,
+import before checking), the post-scan hook, the clean-up, the endpoints' 404 cases and
+`/Waveform/Info`.
 
 `e2e/run_e2e.py` generates a small music library with known loud and quiet sections (an MP3,
 a FLAC whose name has spaces, both quotes and a colon, a mono FLAC, a stereo FLAC with a louder
-right channel, a file that is not audio), runs the task through the API and checks the
-endpoints: `/Waveform/Info` (200 before the task ran, both casings, for a user who sees no track,
-401 without a token), sample counts, levels, both casings, the loudness of every track against
-the image's own ffmpeg `ebur128` (to 0.1 LU, real music too with `--extra-track`), 404 for an unknown id, an album, a
-user without access to the library, and before the task ran, 401 without a token, re-analysis
-after a file changes, and deletion of the waveform when a track is removed.
+right channel, a file that is not audio, a K-weighting test and a 5.1 file) and checks: that the
+scan building the library runs the task by itself; `/Waveform/Info` (both casings, for a user
+who sees no track, 401 without a token); an upgrade from 1.2 (server stopped, one track's row
+swapped for a 1.2 JSON file: served, then moved into the database by the next run); sample
+counts, levels, both casings; the loudness of every track against the image's own ffmpeg
+`ebur128` (to 0.1 LU, real music too with `--extra-track`); 404 for an unknown id, an album and
+a user without access to the library, 401 without a token; re-analysis after a file changes;
+deletion of the waveform when a track is removed; and a track added to the library analysed
+after the scan with no run by hand.
 
 Targets Jellyfin **12.3** (`Jellyfin.Controller` 12.3.0, `targetAbi` 12.3.0.0, .NET 10). The
 end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
@@ -179,9 +203,9 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_1.2.0.0/` on the server and copy
+2. Create `<config>/plugins/Waveform_1.3.0.0/` on the server and copy
    `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of any older
-   version (`Waveform_1.1.0.0/`), so the server does not load two.
+   version (`Waveform_1.2.0.0/`), so the server does not load two.
 3. Restart Jellyfin. The plugin shows as **Waveform** under Dashboard → Plugins, and the task
    under Scheduled Tasks → Library.
 

@@ -4,14 +4,16 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <AssemblyVersion>1.2.0.0</AssemblyVersion>
-    <FileVersion>1.2.0.0</FileVersion>
+    <AssemblyVersion>1.3.0.0</AssemblyVersion>
+    <FileVersion>1.3.0.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- Supplied by the Jellyfin server at runtime: never copied next to the plugin. -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Jellyfin.Controller" Version="12.3.0" ExcludeAssets="runtime" />
+    <!-- Jellyfin 12.3 ships this version with its native SQLite (Directory.Packages.props at v12.3). -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" ExcludeAssets="runtime" />
   </ItemGroup>
 
   <ItemGroup>
