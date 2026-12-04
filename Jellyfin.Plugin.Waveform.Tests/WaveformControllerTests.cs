@@ -50,20 +50,18 @@ public sealed class WaveformControllerTests : IDisposable
 
     private ActionResult<WaveformDto> Get(Guid itemId, Guid user) => Get(itemId, user.ToString("N"));
 
-    private ActionResult<WaveformDto> Get(Guid itemId, string user)
+    private ActionResult<WaveformDto> Get(Guid itemId, string user) => Controller(user).GetWaveform(itemId);
+
+    private WaveformController Controller(string user) => new(_library.Object, _store)
     {
-        var controller = new WaveformController(_library.Object, _store)
+        ControllerContext = new ControllerContext
         {
-            ControllerContext = new ControllerContext
+            HttpContext = new DefaultHttpContext
             {
-                HttpContext = new DefaultHttpContext
-                {
-                    User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("Jellyfin-UserId", user) }, "Test")),
-                },
+                User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("Jellyfin-UserId", user) }, "Test")),
             },
-        };
-        return controller.GetWaveform(itemId);
-    }
+        },
+    };
 
     [Fact]
     public void ServesTheWaveformOfAnAnalysedTrack()
@@ -155,5 +153,28 @@ public sealed class WaveformControllerTests : IDisposable
         Assert.Equal("Waveform", controller.GetCustomAttribute<RouteAttribute>()!.Template);
         Assert.Equal("{itemId}", action.GetCustomAttribute<HttpGetAttribute>()!.Template);
         Assert.Contains(JsonDefaults.CamelCaseMediaType, controller.GetCustomAttribute<ProducesAttribute>()!.ContentTypes.ToArray());
+    }
+
+    [Fact]
+    public void InfoAnswersWithTheSliceLengthOfTheWaveforms()
+    {
+        // Before any track is analysed, and for a user who sees no track: a client asks this
+        // once to learn whether the server has the plugin at all.
+        var result = Controller(Bob.ToString("N")).GetInfo();
+
+        Assert.Null(result.Result);
+        Assert.NotNull(result.Value);
+        Assert.Equal("{\"SampleDuration\":0.25}", JsonSerializer.Serialize(result.Value, JsonDefaults.PascalCaseOptions));
+        Assert.Equal("{\"sampleDuration\":0.25}", JsonSerializer.Serialize(result.Value, JsonDefaults.CamelCaseOptions));
+    }
+
+    [Fact]
+    public void IsGetWaveformInfoForSignedInUsersOnly()
+    {
+        var controller = typeof(WaveformController);
+        var action = controller.GetMethod(nameof(WaveformController.GetInfo))!;
+        Assert.NotNull(controller.GetCustomAttribute<AuthorizeAttribute>());
+        Assert.Null(action.GetCustomAttribute<AllowAnonymousAttribute>());
+        Assert.Equal("Info", action.GetCustomAttribute<HttpGetAttribute>()?.Template);
     }
 }

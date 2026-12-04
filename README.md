@@ -34,8 +34,21 @@ LLM-developed projects to say.
   own `/MediaSegments/{itemId}`), it is not a music track, or it has not been analysed since its
   file last changed. A client should then fall back to a plain seek bar.
 
-The route is deliberately not under `/Audio/`, so that an endpoint added to Jellyfin later
-cannot collide with it.
+`GET /Waveform/Info`, for signed-in users, always answers 200, before any track is analysed and
+whatever the user may see:
+
+```json
+{"SampleDuration": 0.1}
+```
+
+(camelCase with the same `Accept` header). A client asks it once per server to learn whether
+the plugin is there, and need not ask for each track: a server without it answers 404 (and
+version 1.0.0.0 of the plugin, 400). A 401 or 403 says the session itself is refused (expired
+token, the user's access schedule), not that the plugin is missing, so it is worth asking again
+later.
+
+The routes are deliberately not under `/Audio/`, so that an endpoint added to Jellyfin later
+cannot collide with them.
 
 ## How it works
 
@@ -92,21 +105,23 @@ installed locally:
 ```bash
 tools/mac.sh test              # unit tests, .NET 10 SDK container
 tools/mac.sh build             # Release DLL + meta.json -> dist/
-tools/mac.sh e2e               # scratch Jellyfin 12.3 container, 19 checks
+tools/mac.sh e2e               # scratch Jellyfin 12.3 container, 21 checks
 tools/mac.sh e2e --no-plugin   # the same checks without the plugin: must fail
 tools/mac.sh e2e --extra-track /path/on/the/mac/track.mp3   # also time the task on a real file
 ```
 
 The unit tests cover the peak computation, the AU reader, the ffmpeg command (with a stand-in
 ffmpeg script: arguments as received, priority, failure, timeout, cancellation), the store
-(file format, rounding, staleness), the task, the clean-up, and the endpoint's 404 cases.
+(file format, rounding, staleness), the task, the clean-up, the endpoint's 404 cases and
+`/Waveform/Info`.
 
 `e2e/run_e2e.py` generates a small music library with known loud and quiet sections (an MP3,
 a FLAC whose name has spaces, both quotes and a colon, a mono FLAC, a stereo FLAC with a louder
 right channel, a file that is not audio), runs the task through the API and checks the
-endpoint: sample counts, levels, both casings, 404 for an unknown id, an album, a user without
-access to the library, and before the task ran, 401 without a token, re-analysis after a file
-changes, and deletion of the waveform when a track is removed.
+endpoint: `/Waveform/Info` (200 before the task ran, both casings, for a user who sees no track,
+401 without a token), sample counts, levels, both casings, 404 for an unknown id, an album, a
+user without access to the library, and before the task ran, 401 without a token, re-analysis
+after a file changes, and deletion of the waveform when a track is removed.
 
 Targets Jellyfin **12.3** (`Jellyfin.Controller` 12.3.0, `targetAbi` 12.3.0.0, .NET 10). The
 end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.

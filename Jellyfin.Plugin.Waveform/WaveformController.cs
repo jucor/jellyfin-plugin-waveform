@@ -57,4 +57,14 @@ public class WaveformController : ControllerBase
 
         return new WaveformDto { SampleDuration = waveform.SampleDuration, Samples = waveform.Samples };
     }
+
+    /// <summary>
+    /// Tells a client that the server has this plugin: a server without it answers 404 (and
+    /// version 1.0.0.0, which had no such route, 400). The literal segment takes precedence over
+    /// <c>{itemId}</c> in ASP.NET Core's routing.
+    /// </summary>
+    /// <returns>The slice length of the waveforms, always.</returns>
+    [HttpGet("Info")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<WaveformInfoDto> GetInfo() => new WaveformInfoDto { SampleDuration = _store.SampleDuration };
 }

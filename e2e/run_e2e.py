@@ -3,7 +3,9 @@
 Builds a small music library of generated tracks with known loud and quiet sections (one
 named with spaces, both quotes and a colon, one mono, one stereo with a louder right
 channel, one that is not audio at all), installs the plugin, runs its scheduled task through
-the API, and checks GET /Waveform/{itemId}:
+the API, and checks GET /Waveform/Info and GET /Waveform/{itemId}:
+  - Info answers 200 {SampleDuration: 0.1} to any signed-in user, even before the task ran
+    (a server without the plugin answers 404: that is how a client tells);
   - 404 before the task has run; 200 after, with about one sample per 0.1 s;
   - loud sections high and quiet ones low; the louder channel wins; mono is not attenuated;
   - PascalCase by default, camelCase when asked with Jellyfin's profile header;
@@ -262,6 +264,13 @@ def main() -> int:
         task = next((t for t in api("GET", "/ScheduledTasks", token) if t["Key"] == TASK_KEY), None)
         check(task is not None and task["Category"] == "Library",
               f"the task is listed in the Library category (got {task and task['Category']})")
+
+        # Before the task has run, so before any waveform exists.
+        answers = [request("GET", "/Waveform/Info", t, accept=a) for t, a in ((token, None), (token, CAMEL), (second_token, None))]
+        check(answers == [(200, {"SampleDuration": 0.1}), (200, {"sampleDuration": 0.1}), (200, {"SampleDuration": 0.1})],
+              f"Info: 200 {{SampleDuration: 0.1}}, camelCase when asked, for any signed-in user (got {str(answers)[:300]})")
+        status, _ = request("GET", "/Waveform/Info", auth=False)
+        check(status == 401, f"Info: 401 without a token (got {status})")
 
         status, _ = waveform(token, ids[LOUD])
         check(status == 404, f"404 before the task has run (got {status})")
