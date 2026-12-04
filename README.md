@@ -110,6 +110,11 @@ tools/mac.sh e2e --no-plugin   # the same checks without the plugin: must fail
 tools/mac.sh e2e --extra-track /path/on/the/mac/track.mp3   # also time the task on a real file
 ```
 
+When the Mac is away, `tools/local.sh test|build|e2e` runs the same steps in Docker on the Linux
+box itself: 2 CPUs and 6 GB per container, no swap, one step at a time under
+`/tmp/wf-heavy.lock`.
+`tools/test_deploy.sh` tests `tools/deploy.sh` with stand-ins for ssh, curl and systemctl.
+
 The unit tests cover the peak computation, the AU reader, the ffmpeg command (with a stand-in
 ffmpeg script: arguments as received, priority, failure, timeout, cancellation), the store
 (file format, rounding, staleness), the task, the clean-up, the endpoint's 404 cases and
@@ -129,8 +134,9 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_1.0.0.0/` on the server and copy
-   `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it.
+2. Create `<config>/plugins/Waveform_1.1.0.0/` on the server and copy
+   `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of any older
+   version (`Waveform_1.0.0.0/`), so the server does not load two.
 3. Restart Jellyfin. The plugin shows as **Waveform** under Dashboard → Plugins, and the task
    under Scheduled Tasks → Library.
 

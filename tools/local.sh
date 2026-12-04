@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Run a step of this project on the optiplex itself, in Docker, when the MacBook is away
+# (same steps as tools/mac.sh):
+#   tools/local.sh test [filter]   unit tests in the .NET 10 SDK container
+#   tools/local.sh build           Release build -> dist/
+#   tools/local.sh e2e [args]      end-to-end test against a scratch Jellyfin container
+# The optiplex runs hot and is shared with other agents: every container gets 2 CPUs and at most
+# 6 GB of memory (3 GB in the e2e), no swap, and each whole step holds /tmp/wf-heavy.lock, so it
+# waits for any other heavy job that takes the same lock. Containers run as you, so bin/ obj/
+# out/ stay yours; NuGet packages are cached in ~/.cache/wf-nuget (delete it to free the space).
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+step=${1:?usage: tools/local.sh test|build|e2e}
+shift
+exec 9>>/tmp/wf-heavy.lock
+flock 9
+nuget=$HOME/.cache/wf-nuget
+sdk='mcr.microsoft.com/dotnet/sdk:10.0'
+
+echo "tree: $(git -C "$here" rev-parse --short HEAD)$([ -z "$(git -C "$here" status --porcelain)" ] || echo ' + uncommitted changes')"
+mkdir -p "$nuget"
+sdk_run() {
+  docker run --rm --cpus 2 --memory 6g --memory-swap 6g --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp -e DOTNET_CLI_HOME=/tmp -e NUGET_PACKAGES=/nuget -e DOTNET_NOLOGO=1 -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    -v "$nuget:/nuget" -v "$here:/src" -w /src "$sdk" "$@"
+}
+
+case "$step" in
+  test)
+    sdk_run dotnet test Jellyfin.Plugin.Waveform.Tests --nologo -v q --logger 'console;verbosity=normal' ${1:+--filter "$1"}
+    ;;
+  build)
+    rm -rf "$here/out" "$here/dist"
+    sdk_run dotnet publish Jellyfin.Plugin.Waveform -c Release -o out --nologo -v q
+    mkdir -p "$here/dist"
+    cp "$here/out/Jellyfin.Plugin.Waveform.dll" "$here/meta.json" "$here/dist/"
+    ;;
+  e2e)
+    cd "$here"
+    E2E_CPUS=2 uv run --no-project python e2e/run_e2e.py "$@"
+    ;;
+  *) echo "unknown step: $step" >&2; exit 2 ;;
+esac

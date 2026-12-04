@@ -15,11 +15,12 @@ the API, and checks GET /Waveform/Info and GET /Waveform/{itemId}:
   - a file changed on disk reads 404 until the task runs again, then the new waveform;
   - a track removed from the library loses its waveform file.
 
-Run from the project root (tools/mac.sh e2e does this on the Mac):
+Run from the project root (tools/mac.sh e2e does this on the Mac, tools/local.sh e2e here):
   uv run --no-project python e2e/run_e2e.py [--no-plugin] [--keep] [--extra-track FILE]
 --no-plugin runs the same checks without installing the plugin: they must fail (RED).
 --extra-track adds a real file to the library and reports how long the task took.
 Needs dist/ from `tools/mac.sh build` unless --no-plugin.
+E2E_CPUS sets the CPUs given to each container (default 4); each has 3 GB of memory and no swap.
 """
 
 from __future__ import annotations
@@ -42,11 +43,11 @@ NAME = "wf-e2e"
 PORT = 18097
 BASE = f"http://127.0.0.1:{PORT}"
 PLUGIN_ID = "6460bde7-334e-47fa-b25d-f5c662e0333a"
-PLUGIN_DIR = "/config/plugins/Waveform_1.0.0.0"
 DATA_DIR = "/config/plugins/Jellyfin.Plugin.Waveform"  # BasePlugin.DataFolderPath
 TASK_KEY = "WaveformPeaks"
 FFMPEG = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
 DOCKER = os.environ.get("DOCKER", "docker")
+CPUS = os.environ.get("E2E_CPUS", "4")
 CLIENT = 'MediaBrowser Client="wf-e2e", Device="e2e", DeviceId="wf-e2e", Version="1.0"'
 CAMEL = 'application/json; profile="CamelCase"'
 
@@ -102,7 +103,7 @@ def docker(*args: str, check_rc: bool = True) -> str:
 
 def on_media(entrypoint: str, *args: str) -> None:
     """Runs a command from the Jellyfin image with the media volume writable."""
-    docker("run", "--rm", "--cpus", "4", "-v", f"{NAME}-media:/media", "--entrypoint", entrypoint, IMAGE, *args)
+    docker("run", "--rm", "--cpus", CPUS, "--memory", "3g", "--memory-swap", "3g", "-v", f"{NAME}-media:/media", "--entrypoint", entrypoint, IMAGE, *args)
 
 
 def request(method: str, path: str, token: str | None = None, body=None, query=None, accept=None, auth=True):
@@ -156,20 +157,22 @@ def make_media(extra: str | None) -> None:
     on_media("sh", "-c", 'head -c 65536 /dev/urandom > "$1"', "sh", f"{ALBUM}/{BROKEN}")
     if extra:
         src = os.path.abspath(extra)
-        docker("run", "--rm", "-v", f"{NAME}-media:/media", "-v", f"{os.path.dirname(src)}:/src:ro",
+        docker("run", "--rm", "--cpus", CPUS, "--memory", "3g", "--memory-swap", "3g", "-v", f"{NAME}-media:/media", "-v", f"{os.path.dirname(src)}:/src:ro",
                "--entrypoint", "cp", IMAGE, f"/src/{os.path.basename(src)}",
                f"{ALBUM}/{EXTRA}{os.path.splitext(src)[1]}")
 
 
 def start_server(with_plugin: bool) -> None:
-    docker("create", "--name", NAME, "--cpus", "4", "--memory", "3g", "-p", f"127.0.0.1:{PORT}:8096",
+    docker("create", "--name", NAME, "--cpus", CPUS, "--memory", "3g", "--memory-swap", "3g", "-p", f"127.0.0.1:{PORT}:8096",
            "-v", f"{NAME}-config:/config", "-v", f"{NAME}-media:/media:ro", IMAGE)
     if with_plugin:
         if not os.path.exists("dist/Jellyfin.Plugin.Waveform.dll"):
             sys.exit("dist/ has no plugin: run tools/mac.sh build first")
+        with open("dist/meta.json") as f:
+            folder = f"Waveform_{json.load(f)['version']}"  # as tools/deploy.sh names it
         # docker cp creates only the last directory level, and /config/plugins does not exist yet.
         with tempfile.TemporaryDirectory() as tmp:
-            shutil.copytree("dist", os.path.join(tmp, "plugins", os.path.basename(PLUGIN_DIR)))
+            shutil.copytree("dist", os.path.join(tmp, "plugins", folder))
             docker("cp", os.path.join(tmp, "plugins"), f"{NAME}:/config/")
     docker("start", NAME)
 
