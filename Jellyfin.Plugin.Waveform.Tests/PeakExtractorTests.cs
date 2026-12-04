@@ -16,6 +16,7 @@ public sealed class PeakExtractorTests : IDisposable
     // 20 frames per second and 0.2 s slices: 4 frames per slice, unlike the plugin's defaults.
     private const int Rate = 20;
     private const double Slice = 0.2;
+    private const double Window = 0.4;
 
     private readonly string _dir = Directory.CreateTempSubdirectory("waveform-tests-").FullName;
 
@@ -38,6 +39,10 @@ public sealed class PeakExtractorTests : IDisposable
     };
 
     private static readonly double[] StereoPeaks = { 0.3, 0.6, 0.05 };
+
+    // Unweighted at 20 Hz, two slices per window: -0.691 + 10 log10(sum of squares / frames)
+    // over slices 0-1, 1-2 and 2.
+    private static readonly double[] StereoLoudness = { -11.940387, -11.205892, -24.563161 };
 
     private static void AssertPeaks(double[] expected, double[]? actual)
     {
@@ -77,15 +82,29 @@ public sealed class PeakExtractorTests : IDisposable
         foreach (var annotation in new[] { 8, 40 })
         {
             using var stream = new MemoryStream(TestAudio.Au(Rate, 2, Stereo, annotation));
-            AssertPeaks(StereoPeaks, await PeakExtractor.ReadPeaksAsync(stream, Slice, CancellationToken.None));
+            AssertPeaks(StereoPeaks, (await PeakExtractor.ReadAsync(stream, Slice, Window, CancellationToken.None))?.Peaks);
         }
+    }
+
+    [Fact]
+    public async Task ReadsTheLoudnessOfEachSliceFromTheSameAudio()
+    {
+        using var stream = new MemoryStream(TestAudio.Au(Rate, 2, Stereo));
+        AssertPeaks(StereoLoudness, (await PeakExtractor.ReadAsync(stream, Slice, Window, CancellationToken.None))?.Loudness);
+    }
+
+    [Fact]
+    public void PeaksAndLoudnessOfDifferentLengthsAreRefused()
+    {
+        // Stored, they would make the task decode that track again on every run.
+        Assert.Throws<InvalidDataException>(() => new Envelopes(new[] { 0.5 }, Array.Empty<double>()));
     }
 
     [Fact]
     public async Task GivesNullWhenTheStreamEndsBeforeTheHeader()
     {
         using var stream = new MemoryStream(new byte[] { 0x2E, 0x73, 0x6E });
-        Assert.Null(await PeakExtractor.ReadPeaksAsync(stream, Slice, CancellationToken.None));
+        Assert.Null(await PeakExtractor.ReadAsync(stream, Slice, Window, CancellationToken.None));
     }
 
     [Theory]
@@ -94,7 +113,7 @@ public sealed class PeakExtractorTests : IDisposable
     public async Task RejectsAnythingButFloatAu(uint magic, uint encoding)
     {
         using var stream = new MemoryStream(TestAudio.Au(Rate, 2, Stereo, encoding: encoding, magic: magic));
-        await Assert.ThrowsAsync<InvalidDataException>(() => PeakExtractor.ReadPeaksAsync(stream, Slice, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidDataException>(() => PeakExtractor.ReadAsync(stream, Slice, Window, CancellationToken.None));
     }
 
     [Fact]
@@ -105,9 +124,10 @@ public sealed class PeakExtractorTests : IDisposable
         var args = Path.Combine(_dir, "args.txt");
         var extractor = FakeFfmpeg($"printf '%s\\n' \"$@\" > '{args}'\ncat '{audio}'");
 
-        var peaks = await extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None);
+        var envelopes = await extractor.ExtractAsync(AwkwardPath, Slice, Window, CancellationToken.None);
 
-        AssertPeaks(StereoPeaks, peaks);
+        AssertPeaks(StereoPeaks, envelopes.Peaks);
+        AssertPeaks(StereoLoudness, envelopes.Loudness);
         Assert.Equal(ExpectedArguments, File.ReadAllLines(args));
     }
 
@@ -120,7 +140,7 @@ public sealed class PeakExtractorTests : IDisposable
         // The priority is lowered just after the start: give it a moment.
         var extractor = FakeFfmpeg($"sleep 1\ncut -d ' ' -f 19 /proc/$$/stat > '{nice}'\ncat '{audio}'");
 
-        await extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None);
+        await extractor.ExtractAsync(AwkwardPath, Slice, Window, CancellationToken.None);
 
         Assert.True(File.Exists(nice), "ffmpeg was not run");
         // Relative to the tests' own nice value: a niced test runner would pass on it alone.
@@ -139,7 +159,7 @@ public sealed class PeakExtractorTests : IDisposable
             exit 1
             """);
 
-        var error = await Assert.ThrowsAsync<InvalidDataException>(() => extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => extractor.ExtractAsync(AwkwardPath, Slice, Window, CancellationToken.None));
 
         Assert.Contains("Invalid data found", error.Message, StringComparison.Ordinal);
         Assert.True(error.Message.Length < 2000, $"a {error.Message.Length}-character message");
@@ -153,7 +173,7 @@ public sealed class PeakExtractorTests : IDisposable
         // More than a pipe buffer on stderr before any audio: reading one stream after the other would hang.
         var extractor = FakeFfmpeg($"head -c 1048576 /dev/zero | tr '\\0' x >&2\ncat '{audio}'", TimeSpan.FromSeconds(10));
 
-        AssertPeaks(StereoPeaks, await extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+        AssertPeaks(StereoPeaks, (await extractor.ExtractAsync(AwkwardPath, Slice, Window, CancellationToken.None)).Peaks);
     }
 
     [Fact]
@@ -165,7 +185,7 @@ public sealed class PeakExtractorTests : IDisposable
         var extractor = FakeFfmpeg($"echo $$ > '{pidFile}'\ncat '{wav}'\nexec sleep 60");
         var clock = Stopwatch.StartNew();
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidDataException>(() => extractor.ExtractAsync(AwkwardPath, Slice, Window, CancellationToken.None));
 
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"took {clock.Elapsed}");
         var pid = int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture);
@@ -179,7 +199,7 @@ public sealed class PeakExtractorTests : IDisposable
         File.WriteAllBytes(audio, TestAudio.Au(Rate, 2, Stereo));
         var extractor = FakeFfmpeg($"cat '{audio}'\nexec sleep 60", TimeSpan.FromMilliseconds(500));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+        await Assert.ThrowsAsync<TimeoutException>(() => extractor.ExtractAsync(AwkwardPath, Slice, Window, CancellationToken.None));
     }
 
     [Fact]
@@ -190,14 +210,14 @@ public sealed class PeakExtractorTests : IDisposable
         var extractor = FakeFfmpeg($"cat '{audio}'\nexec sleep 60");
         using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extractor.ExtractAsync(AwkwardPath, Slice, cancel.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extractor.ExtractAsync(AwkwardPath, Slice, Window, cancel.Token));
     }
 
     [Fact]
     public async Task ReportsFfmpegsErrorWhenItFails()
     {
         var extractor = FakeFfmpeg("echo 'Error opening input file' >&2\nexit 1");
-        var error = await Assert.ThrowsAsync<InvalidDataException>(() => extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => extractor.ExtractAsync(AwkwardPath, Slice, Window, CancellationToken.None));
         Assert.Contains("Error opening input file", error.Message, StringComparison.Ordinal);
     }
 
@@ -208,7 +228,7 @@ public sealed class PeakExtractorTests : IDisposable
         var extractor = FakeFfmpeg($"echo $$ > '{pidFile}'\nexec sleep 60", TimeSpan.FromMilliseconds(500));
         var clock = Stopwatch.StartNew();
 
-        await Assert.ThrowsAsync<TimeoutException>(() => extractor.ExtractAsync(AwkwardPath, Slice, CancellationToken.None));
+        await Assert.ThrowsAsync<TimeoutException>(() => extractor.ExtractAsync(AwkwardPath, Slice, Window, CancellationToken.None));
 
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"took {clock.Elapsed}");
         var pid = int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture);
@@ -222,7 +242,7 @@ public sealed class PeakExtractorTests : IDisposable
         var extractor = FakeFfmpeg($"echo $$ > '{pidFile}'\nexec sleep 60");
         using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extractor.ExtractAsync(AwkwardPath, Slice, cancel.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extractor.ExtractAsync(AwkwardPath, Slice, Window, cancel.Token));
 
         var pid = int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture);
         Assert.True(SpinWait.SpinUntil(() => IsGone(pid), TimeSpan.FromSeconds(5)), "ffmpeg is still running");

@@ -1,7 +1,7 @@
 # Waveform: a Jellyfin plugin
 
-Computes the waveform of every music track on a Jellyfin server and serves it, so a music app
-can draw its seek bar as a waveform. Written for [Finamp](https://github.com/finamp-app/finamp),
+Computes the waveform and the loudness over time of every music track on a Jellyfin server and
+serves them, so a music app can draw its seek bar as a waveform. Written for [Finamp](https://github.com/finamp-app/finamp),
 whose maintainers will draw one once the server provides the data
 ([finamp-app/finamp#1011](https://github.com/finamp-app/finamp/issues/1011)), but any client
 can use it.
@@ -34,14 +34,34 @@ LLM-developed projects to say.
   own `/MediaSegments/{itemId}`), it is not a music track, or it has not been analysed since its
   file last changed. A client should then fall back to a plain seek bar.
 
+`GET /Waveform/{itemId}/Loudness` (from version 1.2), for signed-in users:
+
+```json
+{"SampleDuration": 0.1, "WindowDuration": 0.4, "Samples": [-31.2, -14.8, -9.6, -9.9, ...]}
+```
+
+- Each value is the **loudness in LUFS** of 0.4 s of audio around its 0.1 s slice: ITU-R
+  BS.1770's K-weighted loudness, which EBU R128 calls *momentary loudness*. Value k covers
+  slices k - 1 to k + 2, so it equals what ffmpeg's `ebur128` filter reports as `M` at
+  (k + 3) × 0.1 s. One decimal; silence and anything quieter reads -70 (BS.1770's absolute
+  gate). As many values as the waveform has samples.
+- Loudness follows what a listener hears, where peaks follow the signal: on a loud master the
+  peaks sit near full scale almost everywhere, while the loudness still shows a quieter intro or
+  breakdown. Turning it into a height on screen is left to the app.
+- **404** in the same cases as the waveform, and for a track analysed by version 1.1 until the
+  task has run again (its peaks are still served meanwhile).
+- About 5 bytes a value, about 15 KB for 5 minutes; the file the plugin keeps per track holds
+  both, so it is about twice the size it was in 1.1.
+
 `GET /Waveform/Info`, for signed-in users, always answers 200, before any track is analysed and
 whatever the user may see:
 
 ```json
-{"SampleDuration": 0.1}
+{"SampleDuration": 0.1, "LoudnessWindowDuration": 0.4}
 ```
 
-(camelCase with the same `Accept` header). A client asks it once per server to learn whether
+(camelCase with the same `Accept` header). Version 1.1 answered without
+`LoudnessWindowDuration`: its presence says the loudness route exists. A client asks it once per server to learn whether
 the plugin is there, and need not ask for each track: a server without it answers 404 (and
 version 1.0.0.0 of the plugin, 400). A 401 or 403 says the session itself is refused (expired
 token, the user's access schedule), not that the plugin is missing, so it is worth asking again
@@ -62,12 +82,29 @@ cannot collide with them.
   [Sun AU](https://en.wikipedia.org/wiki/Au_file_format) on its standard output. The AU header
   gives the sample rate and channel count, so nothing is resampled or downmixed before the peaks
   are taken. ffmpeg is killed after 5 minutes on one track, or when the task is cancelled.
+- The loudness is computed from the same decoded audio, in the plugin: each channel goes through
+  BS.1770's two K-weighting filters (coefficients for the track's own sample rate, from the
+  analog parameters ffmpeg's `ebur128` filter uses, which give back BS.1770's tabulated values at
+  48 kHz), then the weighted mean square of each 0.4 s gives
+  $-0.691 + 10\log_{10}(\text{mean square})$. Channel weights are ffmpeg's: 0 for the LFE, 1.41
+  for back, side and surround channels, 1 for the others. The decoded audio does not say its
+  layout, so it is the one ffmpeg assumes for the channel count (mono, stereo, 2.1, 4.0, 5.0,
+  5.1, 6.1, 7.1; beyond 8 channels, 1 throughout). BS.1770 itself weighs the back pair of 7.1
+  at 1 where ffmpeg uses 1.41. At the start and end of a track only the audio there counts. A
+  damaged (non-numeric) sample counts as silence. Below 3,364 Hz, which no music file uses, the
+  filters cannot be built and the audio is measured unweighted.
+- At sample rates that are not a multiple of 10 (11,025 Hz), ffmpeg's `ebur128` reports every
+  `rate / 10` samples rounded down, so its clock drifts from the plugin's 0.1 s slices (about
+  0.27 s after 10 minutes at 11,025 Hz): the "equals ffmpeg's M" above holds exactly at rates that
+  are multiples of 10, which is every common one.
 - A track that fails (undecodable file, timeout) is logged and skipped; the task carries on and
   tries it again next time.
 - Each waveform is a JSON file in the plugin's data folder,
   `<config>/plugins/Jellyfin.Plugin.Waveform/<itemId>.json`, never next to the media. It records
   the source file's modification time and size and the slice length: if any of them no longer
-  matches, the endpoint answers 404 and the next run redoes the track.
+  matches, the endpoint answers 404 and the next run redoes the track. The loudness and its window
+  length are kept in the same file; a file from version 1.1, which has none, keeps serving its
+  peaks, and the next run redoes the track for its loudness (a whole library's worth of work, once).
 - When a track leaves the library, its file is deleted. Each complete run also deletes the files
   of tracks no longer in the library (removed while the plugin was off, or during the run).
 
@@ -83,7 +120,9 @@ plugin's decode against two ways of getting 100 ms envelopes with ffmpeg filters
 | `astats` 100 ms peaks | 4.7 - 5.1 s | 1.2 s |
 
 On the Mac, the whole task (that track plus five short ones and a broken file) took 0.5 s inside
-Jellyfin 12.3; the plugin itself has not been timed on the Synology.
+Jellyfin 12.3; the plugin itself has not been timed on the Synology. Version 1.2 also measures the
+loudness, in the plugin, from the same decode: the task over the e2e library with a 6 min 19 s
+MP3 still took 0.5 s on the Mac.
 
 ## Settings
 
@@ -94,6 +133,9 @@ None in the dashboard. Every value meant to be changed is a named constant in
 |---|---|---|
 | `SampleDuration` | 0.1 s | audio summarised by each sample; changing it makes every stored waveform stale |
 | `SampleDecimals` | 3 | decimals kept in each sample |
+| `LoudnessWindowDuration` | 0.4 s | audio in each loudness value (rounded to whole slices); changing it makes every stored loudness stale |
+| `LoudnessFloor` | -70 LUFS | what silence and anything quieter reads |
+| `LoudnessDecimals` | 1 | decimals kept in each loudness value |
 | `FfmpegTimeout` | 5 min | longest ffmpeg may take on one track |
 | `TaskInterval` | 24 h | default schedule of the task (the dashboard can change it) |
 
@@ -105,7 +147,7 @@ installed locally:
 ```bash
 tools/mac.sh test              # unit tests, .NET 10 SDK container
 tools/mac.sh build             # Release DLL + meta.json -> dist/
-tools/mac.sh e2e               # scratch Jellyfin 12.3 container, 21 checks
+tools/mac.sh e2e               # scratch Jellyfin 12.3 container, 36 checks
 tools/mac.sh e2e --no-plugin   # the same checks without the plugin: must fail
 tools/mac.sh e2e --extra-track /path/on/the/mac/track.mp3   # also time the task on a real file
 ```
@@ -115,16 +157,19 @@ box itself: 2 CPUs and 6 GB per container, no swap, one step at a time under
 `/tmp/wf-heavy.lock`.
 `tools/test_deploy.sh` tests `tools/deploy.sh` with stand-ins for ssh, curl and systemctl.
 
-The unit tests cover the peak computation, the AU reader, the ffmpeg command (with a stand-in
-ffmpeg script: arguments as received, priority, failure, timeout, cancellation), the store
-(file format, rounding, staleness), the task, the clean-up, the endpoint's 404 cases and
-`/Waveform/Info`.
+The unit tests cover the peak computation, the loudness computation (BS.1770's tabulated filter
+coefficients at 48 kHz, EBU Tech 3341's 1 kHz calibration tone at 48 and 44.1 kHz, the window's
+position and edges, channel weights, silence, damaged samples, one value per slice), the AU
+reader, the ffmpeg command (with a stand-in ffmpeg script: arguments as received, priority,
+failure, timeout, cancellation), the store (file format, rounding, staleness, files from 1.1),
+the task, the clean-up, the endpoints' 404 cases and `/Waveform/Info`.
 
 `e2e/run_e2e.py` generates a small music library with known loud and quiet sections (an MP3,
 a FLAC whose name has spaces, both quotes and a colon, a mono FLAC, a stereo FLAC with a louder
 right channel, a file that is not audio), runs the task through the API and checks the
-endpoint: `/Waveform/Info` (200 before the task ran, both casings, for a user who sees no track,
-401 without a token), sample counts, levels, both casings, 404 for an unknown id, an album, a
+endpoints: `/Waveform/Info` (200 before the task ran, both casings, for a user who sees no track,
+401 without a token), sample counts, levels, both casings, the loudness of every track against
+the image's own ffmpeg `ebur128` (to 0.1 LU, real music too with `--extra-track`), 404 for an unknown id, an album, a
 user without access to the library, and before the task ran, 401 without a token, re-analysis
 after a file changes, and deletion of the waveform when a track is removed.
 
@@ -134,9 +179,9 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_1.1.0.0/` on the server and copy
+2. Create `<config>/plugins/Waveform_1.2.0.0/` on the server and copy
    `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of any older
-   version (`Waveform_1.0.0.0/`), so the server does not load two.
+   version (`Waveform_1.1.0.0/`), so the server does not load two.
 3. Restart Jellyfin. The plugin shows as **Waveform** under Dashboard → Plugins, and the task
    under Scheduled Tasks → Library.
 

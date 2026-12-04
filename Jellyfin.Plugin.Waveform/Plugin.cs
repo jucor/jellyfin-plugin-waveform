@@ -33,6 +33,6 @@ public class Plugin : BasePlugin<BasePluginConfiguration>
 
     /// <inheritdoc />
     public override string Description =>
-        "Computes the peaks of every music track in a scheduled task, and serves them at GET /Waveform/{itemId}. "
-        + "GET /Waveform/Info tells an app the plugin is there.";
+        "Computes the peaks and the loudness of every music track in a scheduled task, and serves them at "
+        + "GET /Waveform/{itemId} and GET /Waveform/{itemId}/Loudness. GET /Waveform/Info tells an app the plugin is there.";
 }

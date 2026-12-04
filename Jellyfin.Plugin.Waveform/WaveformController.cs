@@ -45,12 +45,7 @@ public class WaveformController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public ActionResult<WaveformDto> GetWaveform([FromRoute, Required] Guid itemId)
     {
-        // The user check of Jellyfin's MediaSegmentsController: null if the item does not exist
-        // or this user may not see it.
-        var claim = User.FindFirst(UserIdClaim)?.Value;
-        var userId = string.IsNullOrEmpty(claim) ? Guid.Empty : Guid.Parse(claim);
-        if (_libraryManager.GetItemById<BaseItem>(itemId, userId) is not Audio track
-            || _store.ReadCurrent(track.Id, FileStamp.Of(track.Path)) is not { } waveform)
+        if (CurrentWaveform(itemId) is not { } waveform)
         {
             return NotFound();
         }
@@ -58,13 +53,49 @@ public class WaveformController : ControllerBase
         return new WaveformDto { SampleDuration = waveform.SampleDuration, Samples = waveform.Samples };
     }
 
+    /// <summary>Gets a track's loudness over time.</summary>
+    /// <param name="itemId">The track.</param>
+    /// <returns>
+    /// The loudness, or 404 in the same cases as the waveform, and for a track analysed by a
+    /// version before 1.2 until the task has measured it again.
+    /// </returns>
+    [HttpGet("{itemId}/Loudness")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult<LoudnessDto> GetLoudness([FromRoute, Required] Guid itemId)
+    {
+        if (CurrentWaveform(itemId) is not { } waveform || !_store.HasCurrentLoudness(waveform))
+        {
+            return NotFound();
+        }
+
+        return new LoudnessDto
+        {
+            SampleDuration = waveform.SampleDuration,
+            WindowDuration = _store.LoudnessWindowDuration,
+            Samples = waveform.Loudness!,
+        };
+    }
+
     /// <summary>
     /// Tells a client that the server has this plugin: a server without it answers 404 (and
     /// version 1.0.0.0, which had no such route, 400). The literal segment takes precedence over
     /// <c>{itemId}</c> in ASP.NET Core's routing.
     /// </summary>
-    /// <returns>The slice length of the waveforms, always.</returns>
+    /// <returns>The slice length of the waveforms and the window of their loudness, always.</returns>
     [HttpGet("Info")]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public ActionResult<WaveformInfoDto> GetInfo() => new WaveformInfoDto { SampleDuration = _store.SampleDuration };
+    public ActionResult<WaveformInfoDto> GetInfo()
+        => new WaveformInfoDto { SampleDuration = _store.SampleDuration, LoudnessWindowDuration = _store.LoudnessWindowDuration };
+
+    private StoredWaveform? CurrentWaveform(Guid itemId)
+    {
+        // The user check of Jellyfin's MediaSegmentsController: null if the item does not exist
+        // or this user may not see it.
+        var claim = User.FindFirst(UserIdClaim)?.Value;
+        var userId = string.IsNullOrEmpty(claim) ? Guid.Empty : Guid.Parse(claim);
+        return _libraryManager.GetItemById<BaseItem>(itemId, userId) is Audio track
+            ? _store.ReadCurrent(track.Id, FileStamp.Of(track.Path))
+            : null;
+    }
 }

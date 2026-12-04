@@ -72,14 +72,17 @@ public sealed class WaveformTaskTests : IDisposable
 
     private IReadOnlyList<double>? Samples(BaseItem track) => _store.ReadCurrent(track.Id, FileStamp.Of(track.Path))?.Samples;
 
+    private IReadOnlyList<double>? Loudness(BaseItem track)
+        => _store.ReadCurrent(track.Id, FileStamp.Of(track.Path)) is { } w && _store.HasCurrentLoudness(w) ? w.Loudness : null;
+
     [Fact]
     public async Task AnalysesEveryAudioTrackWithNoWaveformOrAStaleOne()
     {
         var fresh = Track("fresh.flac");
         var stale = Track("stale.flac");
         var added = Track("added.flac");
-        _store.Write(fresh.Id, FileStamp.Of(fresh.Path)!, new[] { 0.9 });
-        _store.Write(stale.Id, FileStamp.Of(stale.Path)! with { Size = 1 }, new[] { 0.9 });
+        _store.Write(fresh.Id, FileStamp.Of(fresh.Path)!, new[] { 0.9 }, new[] { -9.0 });
+        _store.Write(stale.Id, FileStamp.Of(stale.Path)! with { Size = 1 }, new[] { 0.9 }, new[] { -9.0 });
 
         await Run(CancellationToken.None, fresh, stale, added);
 
@@ -91,6 +94,21 @@ public sealed class WaveformTaskTests : IDisposable
         Assert.Equal(new[] { 0.3, 0.7 }, Samples(stale));
         Assert.Equal(new[] { 0.3, 0.7 }, Samples(added));
         Assert.Equal(new[] { 0.9 }, Samples(fresh));
+        Assert.Equal(2, Loudness(added)?.Count);
+    }
+
+    [Fact]
+    public async Task ATrackWithPeaksButNoLoudnessIsAnalysedAgain()
+    {
+        var old = Track("old.flac");
+        _store.Write(old.Id, FileStamp.Of(old.Path)!, new[] { 0.9 });
+
+        await Run(CancellationToken.None, old);
+
+        Assert.Equal(new[] { old.Path }, Analysed());
+        Assert.Equal(new[] { 0.3, 0.7 }, Samples(old));
+        // 20 Hz mono, unweighted, two slices per window: slices 0-1, then 1 alone.
+        Assert.Equal(new[] { -12.5, -10.3 }, Loudness(old));
     }
 
     [Fact]

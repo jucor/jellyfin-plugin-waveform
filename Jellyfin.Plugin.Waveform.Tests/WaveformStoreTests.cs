@@ -34,6 +34,71 @@ public sealed class WaveformStoreTests : IDisposable
     }
 
     [Fact]
+    public void KeepsTheLoudnessRoundedWithItsWindow()
+    {
+        var store = new WaveformStore(_dir, Slice, Decimals, loudnessWindowDuration: 0.75, loudnessDecimals: 0);
+        store.Write(Item, Source, new[] { 0.5, 0.25 }, new[] { -23.46, -70.0 });
+
+        Assert.Equal(
+            "{\"DateModified\":\"2025-07-14T09:08:07.1234567Z\",\"Size\":4812345,\"SampleDuration\":0.25,\"Samples\":[0.5,0.25],"
+            + "\"LoudnessWindowDuration\":0.75,\"Loudness\":[-23,-70]}",
+            File.ReadAllText(store.PathOf(Item)));
+        var waveform = store.ReadCurrent(Item, Source);
+        Assert.NotNull(waveform);
+        Assert.True(store.HasCurrentLoudness(waveform!), "the loudness just written is not served");
+        Assert.Equal(new[] { -23.0, -70.0 }, waveform!.Loudness);
+    }
+
+    [Fact]
+    public void TheWindowServedIsTheWindowMeasured()
+    {
+        // Windows are measured in whole slices: 0.25 s over 0.1 s slices is 3 slices.
+        Assert.Equal(0.3, new WaveformStore(_dir, 0.1, Decimals, loudnessWindowDuration: 0.25).LoudnessWindowDuration);
+        Assert.Equal(0.4, new WaveformStore(_dir, 0.1, Decimals, loudnessWindowDuration: 0.4).LoudnessWindowDuration);
+    }
+
+    [Fact]
+    public void AFileWithNoSamplesIsNoWaveformRatherThanAnError()
+    {
+        // Valid JSON the plugin never writes.
+        File.WriteAllText(Store().PathOf(Item), "{\"DateModified\":\"2025-07-14T09:08:07.1234567Z\",\"Size\":4812345,\"SampleDuration\":0.25,\"Samples\":null}");
+        StoredWaveform? waveform = null;
+        Assert.Null(Record.Exception(() => waveform = Store().ReadCurrent(Item, Source)));
+        Assert.Null(waveform);
+    }
+
+    [Fact]
+    public void AWaveformWithoutLoudnessIsCurrentButHasNoLoudness()
+    {
+        // Written by version 1.1: the peaks are still served while the loudness is computed.
+        var store = new WaveformStore(_dir, Slice, Decimals, loudnessWindowDuration: 0.75);
+        store.Write(Item, Source, new[] { 0.25 });
+
+        var waveform = store.ReadCurrent(Item, Source);
+        Assert.NotNull(waveform);
+        Assert.False(store.HasCurrentLoudness(waveform!), "a waveform without loudness claims to have one");
+    }
+
+    [Fact]
+    public void LoudnessMeasuredOverAnotherWindowIsStale()
+    {
+        new WaveformStore(_dir, Slice, Decimals, loudnessWindowDuration: 0.75).Write(Item, Source, new[] { 0.25 }, new[] { -20.0 });
+
+        var store = new WaveformStore(_dir, Slice, Decimals, loudnessWindowDuration: 0.5);
+        var waveform = store.ReadCurrent(Item, Source);
+        Assert.NotNull(waveform);
+        Assert.False(store.HasCurrentLoudness(waveform!), "a loudness measured over 0.75 s is served as 0.5 s");
+    }
+
+    [Fact]
+    public void LoudnessOfAnotherLengthThanThePeaksIsNotServed()
+    {
+        var store = new WaveformStore(_dir, Slice, Decimals, loudnessWindowDuration: 0.75);
+        store.Write(Item, Source, new[] { 0.25, 0.5 }, new[] { -20.0 });
+        Assert.False(store.HasCurrentLoudness(store.ReadCurrent(Item, Source)!), "a loudness missing a value is served");
+    }
+
+    [Fact]
     public void ReadsBackTheWaveformOfAnUnchangedFile()
     {
         Store().Write(Item, Source, new[] { 0.25, 0.75 });

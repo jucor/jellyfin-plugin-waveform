@@ -15,7 +15,7 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.Waveform;
 
 /// <summary>
-/// Computes the waveform of every music track that has none, or whose file changed since.
+/// Computes the waveform and loudness of every music track that has none, or whose file changed since.
 /// </summary>
 public class WaveformTask : IScheduledTask
 {
@@ -54,7 +54,7 @@ public class WaveformTask : IScheduledTask
     public string Key => "WaveformPeaks";
 
     /// <inheritdoc />
-    public string Description => "Computes the waveform of each music track not analysed yet or changed since, for GET /Waveform/{itemId}.";
+    public string Description => "Computes the waveform and loudness of each music track not analysed yet or changed since, for GET /Waveform/{itemId} and /Waveform/{itemId}/Loudness.";
 
     /// <inheritdoc />
     public string Category => _localization.GetLocalizedString("TasksLibraryCategory");
@@ -77,10 +77,11 @@ public class WaveformTask : IScheduledTask
             try
             {
                 // A track that is not a file here (no path, a stream URL, a missing file) has no stamp.
-                if (FileStamp.Of(track.Path) is { } source && _store.ReadCurrent(track.Id, source) is null)
+                if (FileStamp.Of(track.Path) is { } source
+                    && (_store.ReadCurrent(track.Id, source) is not { } current || !_store.HasCurrentLoudness(current)))
                 {
-                    var peaks = await _extractor.ExtractAsync(track.Path, _store.SampleDuration, cancellationToken).ConfigureAwait(false);
-                    _store.Write(track.Id, source, peaks);
+                    var envelopes = await _extractor.ExtractAsync(track.Path, _store.SampleDuration, _store.LoudnessWindowDuration, cancellationToken).ConfigureAwait(false);
+                    _store.Write(track.Id, source, envelopes.Peaks, envelopes.Loudness);
                     analysed++;
                 }
             }

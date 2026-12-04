@@ -13,6 +13,7 @@ public sealed class WaveformStore
 {
     private readonly string _directory;
     private readonly int _decimals;
+    private readonly int _loudnessDecimals;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WaveformStore"/> class.
@@ -20,15 +21,36 @@ public sealed class WaveformStore
     /// <param name="directory">Where the files go; created on the first write.</param>
     /// <param name="sampleDuration">Seconds per sample: a waveform computed with another value is stale.</param>
     /// <param name="decimals">Decimal places kept in each sample.</param>
-    public WaveformStore(string directory, double sampleDuration, int decimals)
+    /// <param name="loudnessWindowDuration">Seconds per loudness value: a loudness measured with another value is stale.</param>
+    /// <param name="loudnessDecimals">Decimal places kept in each loudness value.</param>
+    public WaveformStore(
+        string directory,
+        double sampleDuration,
+        int decimals,
+        double loudnessWindowDuration = Tunables.LoudnessWindowDuration,
+        int loudnessDecimals = Tunables.LoudnessDecimals)
     {
         _directory = directory;
         SampleDuration = sampleDuration;
         _decimals = decimals;
+        // The window actually measured: a whole number of slices.
+        LoudnessWindowDuration = Math.Round(LoudnessAccumulator.WindowSlices(loudnessWindowDuration, sampleDuration) * sampleDuration, 9);
+        _loudnessDecimals = loudnessDecimals;
     }
 
     /// <summary>Gets the seconds of audio each sample summarises.</summary>
     public double SampleDuration { get; }
+
+    /// <summary>Gets the seconds of audio each loudness value is measured over: a whole number of slices.</summary>
+    public double LoudnessWindowDuration { get; }
+
+    /// <summary>Tells whether a current waveform also has its loudness, measured as this store expects.</summary>
+    /// <param name="waveform">A waveform from <see cref="ReadCurrent"/>.</param>
+    /// <returns><c>true</c> if its loudness can be served.</returns>
+    public bool HasCurrentLoudness(StoredWaveform waveform)
+        => waveform.Loudness is { } loudness
+            && waveform.LoudnessWindowDuration == LoudnessWindowDuration
+            && loudness.Count == waveform.Samples.Count;
 
     /// <summary>Gives the file holding an item's waveform.</summary>
     /// <param name="itemId">The item.</param>
@@ -58,6 +80,7 @@ public sealed class WaveformStore
         }
 
         return waveform is not null
+            && waveform.Samples is not null
             && waveform.DateModified == source.DateModified
             && waveform.Size == source.Size
             && waveform.SampleDuration == SampleDuration
@@ -69,7 +92,8 @@ public sealed class WaveformStore
     /// <param name="itemId">The item.</param>
     /// <param name="source">The stamp of the file the samples were computed from.</param>
     /// <param name="samples">The peaks, from 0 to 1.</param>
-    public void Write(Guid itemId, FileStamp source, IEnumerable<double> samples)
+    /// <param name="loudness">The loudness of each slice in LUFS, if measured.</param>
+    public void Write(Guid itemId, FileStamp source, IEnumerable<double> samples, IEnumerable<double>? loudness = null)
     {
         var waveform = new StoredWaveform
         {
@@ -77,6 +101,8 @@ public sealed class WaveformStore
             Size = source.Size,
             SampleDuration = SampleDuration,
             Samples = samples.Select(s => Math.Round(s, _decimals)).ToArray(),
+            LoudnessWindowDuration = loudness is null ? null : LoudnessWindowDuration,
+            Loudness = loudness?.Select(l => Math.Round(l, _loudnessDecimals)).ToArray(),
         };
         Directory.CreateDirectory(_directory);
         // Written aside then moved over, so a reader never sees half a file.

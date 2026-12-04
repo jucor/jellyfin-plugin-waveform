@@ -19,6 +19,7 @@ namespace Jellyfin.Plugin.Waveform.Tests;
 public sealed class WaveformControllerTests : IDisposable
 {
     private const double Slice = 0.25;
+    private const double LoudnessWindow = 0.5;
 
     private static readonly Guid TrackId = Guid.Parse("5d3c1a2b-7e8f-4a9b-8c0d-1e2f3a4b5c6d");
     private static readonly Guid Alice = Guid.Parse("a11ce000-0000-4000-8000-000000000001");
@@ -31,7 +32,7 @@ public sealed class WaveformControllerTests : IDisposable
 
     public WaveformControllerTests()
     {
-        _store = new WaveformStore(Path.Combine(_dir, "waveforms"), Slice, 2);
+        _store = new WaveformStore(Path.Combine(_dir, "waveforms"), Slice, 2, LoudnessWindow);
         _file = Path.Combine(_dir, "track.flac");
         File.WriteAllBytes(_file, new byte[321]);
     }
@@ -46,7 +47,11 @@ public sealed class WaveformControllerTests : IDisposable
         _library.Setup(l => l.GetItemById<BaseItem>(TrackId, Alice)).Returns(item);
     }
 
-    private void Analysed() => _store.Write(TrackId, FileStamp.Of(_file)!, new[] { 0.5, 0.25 });
+    private void Analysed() => _store.Write(TrackId, FileStamp.Of(_file)!, new[] { 0.5, 0.25 }, new[] { -20.5, -31.0 });
+
+    private void AnalysedByVersion11() => _store.Write(TrackId, FileStamp.Of(_file)!, new[] { 0.5, 0.25 });
+
+    private ActionResult<LoudnessDto> GetLoudness(Guid itemId, Guid user) => Controller(user.ToString("N")).GetLoudness(itemId);
 
     private ActionResult<WaveformDto> Get(Guid itemId, Guid user) => Get(itemId, user.ToString("N"));
 
@@ -74,6 +79,56 @@ public sealed class WaveformControllerTests : IDisposable
         Assert.NotNull(dto);
         Assert.Equal("{\"SampleDuration\":0.25,\"Samples\":[0.5,0.25]}", JsonSerializer.Serialize(dto, JsonDefaults.PascalCaseOptions));
         Assert.Equal("{\"sampleDuration\":0.25,\"samples\":[0.5,0.25]}", JsonSerializer.Serialize(dto, JsonDefaults.CamelCaseOptions));
+    }
+
+    [Fact]
+    public void ServesTheLoudnessOfAnAnalysedTrack()
+    {
+        Library(new Audio());
+        Analysed();
+
+        var dto = GetLoudness(TrackId, Alice).Value;
+
+        Assert.NotNull(dto);
+        Assert.Equal("{\"SampleDuration\":0.25,\"WindowDuration\":0.5,\"Samples\":[-20.5,-31]}", JsonSerializer.Serialize(dto, JsonDefaults.PascalCaseOptions));
+        Assert.Equal("{\"sampleDuration\":0.25,\"windowDuration\":0.5,\"samples\":[-20.5,-31]}", JsonSerializer.Serialize(dto, JsonDefaults.CamelCaseOptions));
+    }
+
+    [Fact]
+    public void ATrackAnalysedBeforeLoudnessHasPeaksButNoLoudnessYet()
+    {
+        Library(new Audio());
+        AnalysedByVersion11();
+        Assert.NotNull(Get(TrackId, Alice).Value);
+        Assert.IsType<NotFoundResult>(GetLoudness(TrackId, Alice).Result);
+    }
+
+    [Fact]
+    public void NoLoudnessForAUserWhoMayNotSeeTheTrackOrForANonTrack()
+    {
+        Library(new Audio());
+        Analysed();
+        Assert.IsType<NotFoundResult>(GetLoudness(TrackId, Bob).Result);
+
+        Library(new Video());
+        Assert.IsType<NotFoundResult>(GetLoudness(TrackId, Alice).Result);
+    }
+
+    [Fact]
+    public void NoLoudnessOnceTheFileChanged()
+    {
+        Library(new Audio());
+        Analysed();
+        File.SetLastWriteTimeUtc(_file, File.GetLastWriteTimeUtc(_file).AddMinutes(3));
+        Assert.IsType<NotFoundResult>(GetLoudness(TrackId, Alice).Result);
+    }
+
+    [Fact]
+    public void IsGetWaveformItemIdLoudness()
+    {
+        var action = typeof(WaveformController).GetMethod(nameof(WaveformController.GetLoudness))!;
+        Assert.Equal("{itemId}/Loudness", action.GetCustomAttribute<HttpGetAttribute>()!.Template);
+        Assert.Null(action.GetCustomAttribute<AllowAnonymousAttribute>());
     }
 
     [Fact]
@@ -164,8 +219,8 @@ public sealed class WaveformControllerTests : IDisposable
 
         Assert.Null(result.Result);
         Assert.NotNull(result.Value);
-        Assert.Equal("{\"SampleDuration\":0.25}", JsonSerializer.Serialize(result.Value, JsonDefaults.PascalCaseOptions));
-        Assert.Equal("{\"sampleDuration\":0.25}", JsonSerializer.Serialize(result.Value, JsonDefaults.CamelCaseOptions));
+        Assert.Equal("{\"SampleDuration\":0.25,\"LoudnessWindowDuration\":0.5}", JsonSerializer.Serialize(result.Value, JsonDefaults.PascalCaseOptions));
+        Assert.Equal("{\"sampleDuration\":0.25,\"loudnessWindowDuration\":0.5}", JsonSerializer.Serialize(result.Value, JsonDefaults.CamelCaseOptions));
     }
 
     [Fact]

@@ -3,9 +3,12 @@
 Builds a small music library of generated tracks with known loud and quiet sections (one
 named with spaces, both quotes and a colon, one mono, one stereo with a louder right
 channel, one that is not audio at all), installs the plugin, runs its scheduled task through
-the API, and checks GET /Waveform/Info and GET /Waveform/{itemId}:
-  - Info answers 200 {SampleDuration: 0.1} to any signed-in user, even before the task ran
-    (a server without the plugin answers 404: that is how a client tells);
+the API, and checks GET /Waveform/Info, GET /Waveform/{itemId} and GET /Waveform/{itemId}/Loudness:
+  - Info answers 200 {SampleDuration: 0.1, LoudnessWindowDuration: 0.4} to any signed-in user,
+    even before the task ran (a server without the plugin answers 404: that is how a client tells);
+  - the loudness equals what the image's own ffmpeg ebur128 filter reports as momentary
+    loudness (M) for the same 0.4 s, on every track, real music included with --extra-track;
+    it is K-weighted (sections at 440 Hz, 6 kHz and 25 Hz) and weighs 5.1 channels as ffmpeg does;
   - 404 before the task has run; 200 after, with about one sample per 0.1 s;
   - loud sections high and quiet ones low; the louder channel wins; mono is not attenuated;
   - PascalCase by default, camelCase when asked with Jellyfin's profile header;
@@ -18,7 +21,8 @@ the API, and checks GET /Waveform/Info and GET /Waveform/{itemId}:
 Run from the project root (tools/mac.sh e2e does this on the Mac, tools/local.sh e2e here):
   uv run --no-project python e2e/run_e2e.py [--no-plugin] [--keep] [--extra-track FILE]
 --no-plugin runs the same checks without installing the plugin: they must fail (RED).
---extra-track adds a real file to the library and reports how long the task took.
+--extra-track adds a real file to the library, checks its loudness against ffmpeg and reports
+how long the task took.
 Needs dist/ from `tools/mac.sh build` unless --no-plugin.
 E2E_CPUS sets the CPUs given to each container (default 4); each has 3 GB of memory and no swap.
 """
@@ -27,7 +31,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -58,7 +64,9 @@ MONO = "03 Mono.flac"
 CHANGING = "04 Changing.flac"
 BROKEN = "05 Broken.mp3"
 REMOVED = "06 To be removed.flac"
-EXTRA = "07 Extra"
+WEIGHTING = "08 Weighting.flac"
+SURROUND = "09 Surround 5.1.flac"
+EXTRA = "10 Extra"
 
 
 def tone(seconds: float, *channels: str) -> list[str]:
@@ -76,6 +84,13 @@ TRACKS = {
     MONO: tone(3, "0.6") + ["-c:a", "flac"],
     CHANGING: tone(5, "0.4") + ["-c:a", "flac"],
     REMOVED: tone(2, "0.5") + ["-c:a", "flac"],
+    # 6 s at 0.5: 440 Hz, then 6 kHz, then 25 Hz, where K-weighting adds +0.01, +4.03 and -10.39 dB.
+    WEIGHTING: ["-f", "lavfi", "-i", "aevalsrc=exprs='0.5*sin(2*PI*if(lt(t,2),440,if(lt(t,4),6000,25))*t)':s=44100:d=6:c=stereo",
+                "-c:a", "flac"],
+    # 3 s of 5.1 (FL FR FC LFE BL BR), each channel at its own level, the LFE loudest: ffmpeg's
+    # ebur128 knows the layout, the plugin infers it from the channel count.
+    SURROUND: ["-f", "lavfi", "-i", "aevalsrc=exprs='0.3*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)|0.25*sin(2*PI*440*t)|"
+               "0.9*sin(2*PI*440*t)|0.15*sin(2*PI*440*t)|0.1*sin(2*PI*440*t)':s=48000:d=3:c=5.1", "-c:a", "flac"],
 }
 CHANGED = tone(2.5, "0.9", "0.9") + ["-c:a", "flac"]
 
@@ -162,6 +177,33 @@ def make_media(extra: str | None) -> None:
                f"{ALBUM}/{EXTRA}{os.path.splitext(src)[1]}")
 
 
+def ffmpeg_momentary(path: str) -> list[float]:
+    """The momentary loudness ffmpeg's ebur128 filter reports every 0.1 s, the first at t = 0.1 s,
+    placed by its own time stamp; nan where ffmpeg printed none. ffmpeg prints "nan" for silence
+    after loud audio (its running sum can end slightly negative): that is silence, so -70."""
+    r = subprocess.run([DOCKER, "run", "--rm", "--cpus", CPUS, "--memory", "3g", "--memory-swap", "3g",
+                        "-v", f"{NAME}-media:/media:ro", "--entrypoint", FFMPEG, IMAGE,
+                        "-nostdin", "-hide_banner", "-nostats", "-loglevel", "verbose", "-i", path,
+                        "-map", "0:a:0", "-af", "ebur128=framelog=verbose", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    found: dict[int, float] = {}
+    for line in r.stderr.splitlines():
+        if m := re.search(r"\bt:\s*(\S+).*?\bM:\s*(\S+)", line):
+            value = float(m.group(2))
+            found[round(float(m.group(1)) * 10) - 1] = value if math.isfinite(value) else -70.0
+    return [found.get(i, math.nan) for i in range(max(found) + 1)] if found else []
+
+
+def matches_ffmpeg(values: list[float], momentary: list[float]) -> tuple[bool, str]:
+    """Value k covers [(k - 1) * 0.1, (k + 3) * 0.1): ffmpeg's M at t = (k + 3) * 0.1, list index k + 2.
+    Compared where the whole window is inside the track; both sides are rounded to 0.1 LU."""
+    pairs = [(k, values[k], max(momentary[k + 2], -70.0)) for k in range(1, len(values) - 2)
+             if k + 2 < len(momentary) and not math.isnan(momentary[k + 2])]
+    worst = max(pairs, key=lambda p: abs(p[1] - p[2]), default=None)
+    ok = len(pairs) >= len(values) - 4 > 0 and worst is not None and abs(worst[1] - worst[2]) <= 0.1 + 1e-9
+    return ok, f"{len(pairs)} values compared, worst at slice {worst and worst[0]}: plugin {worst and worst[1]}, ffmpeg {worst and worst[2]}"
+
+
 def start_server(with_plugin: bool) -> None:
     docker("create", "--name", NAME, "--cpus", CPUS, "--memory", "3g", "--memory-swap", "3g", "-p", f"127.0.0.1:{PORT}:8096",
            "-v", f"{NAME}-config:/config", "-v", f"{NAME}-media:/media:ro", IMAGE)
@@ -223,6 +265,15 @@ def waveform(token: str | None, item: str, accept: str | None = None, auth: bool
     return request("GET", f"/Waveform/{item}", token, accept=accept, auth=auth)
 
 
+def loudness(token: str | None, item: str, accept: str | None = None, auth: bool = True):
+    return request("GET", f"/Waveform/{item}/Loudness", token, accept=accept, auth=auth)
+
+
+def loudness_of(token: str, item: str) -> list[float]:
+    status, body = loudness(token, item)
+    return body["Samples"] if status == 200 and isinstance(body, dict) else []
+
+
 def samples_of(token: str, item: str) -> list[float]:
     status, body = waveform(token, item)
     return body["Samples"] if status == 200 and isinstance(body, dict) else []
@@ -270,13 +321,16 @@ def main() -> int:
 
         # Before the task has run, so before any waveform exists.
         answers = [request("GET", "/Waveform/Info", t, accept=a) for t, a in ((token, None), (token, CAMEL), (second_token, None))]
-        check(answers == [(200, {"SampleDuration": 0.1}), (200, {"sampleDuration": 0.1}), (200, {"SampleDuration": 0.1})],
-              f"Info: 200 {{SampleDuration: 0.1}}, camelCase when asked, for any signed-in user (got {str(answers)[:300]})")
+        pascal, camel = {"SampleDuration": 0.1, "LoudnessWindowDuration": 0.4}, {"sampleDuration": 0.1, "loudnessWindowDuration": 0.4}
+        check(answers == [(200, pascal), (200, camel), (200, pascal)],
+              f"Info: 200 {{SampleDuration: 0.1, LoudnessWindowDuration: 0.4}}, camelCase when asked, for any signed-in user (got {str(answers)[:300]})")
         status, _ = request("GET", "/Waveform/Info", auth=False)
         check(status == 401, f"Info: 401 without a token (got {status})")
 
         status, _ = waveform(token, ids[LOUD])
         check(status == 404, f"404 before the task has run (got {status})")
+        status, _ = loudness(token, ids[LOUD])
+        check(status == 404, f"loudness: 404 before the task has run (got {status})")
 
         result = run_task(token)
         print("task result:", result)
@@ -298,6 +352,29 @@ def main() -> int:
         check(status == 200 and isinstance(body, dict) and list(body) == ["sampleDuration", "samples"],
               f"camelCase when asked with Jellyfin's profile header (got {status}, {str(body)[:80]})")
 
+        status, body = loudness(token, ids[LOUD])
+        loud_l = body.get("Samples", []) if isinstance(body, dict) else []
+        check(status == 200 and isinstance(body, dict) and list(body) == ["SampleDuration", "WindowDuration", "Samples"]
+              and body["SampleDuration"] == 0.1 and body["WindowDuration"] == 0.4 and len(loud_l) == len(loud),
+              f"loudness: 200 {{SampleDuration: 0.1, WindowDuration: 0.4, Samples}}, one value per peak "
+              f"(got {status}, {str(body)[:120]}, {len(loud_l)} values for {len(loud)} peaks)")
+        check(bool(loud_l) and all(round(v, 1) == v and v >= -70 for v in loud_l), "loudness: 1 decimal, never below -70")
+        step = (sum(loud_l[5:16]) / 11 - sum(loud_l[25:36]) / 11) if len(loud_l) >= 36 else 0
+        check(abs(step - 24.1) <= 0.3, f"loudness: the quiet section (0.05) is 20 log10(0.8 / 0.05) = 24.1 dB below the loud ones (got {step:.2f})")
+        status, body = loudness(token, ids[LOUD], accept=CAMEL)
+        check(status == 200 and isinstance(body, dict) and list(body) == ["sampleDuration", "windowDuration", "samples"],
+              f"loudness: camelCase when asked (got {status}, {str(body)[:80]})")
+        for name in (LOUD, QUOTED, MONO, CHANGING, WEIGHTING, SURROUND):
+            ok, detail = matches_ffmpeg(loudness_of(token, ids[name]), ffmpeg_momentary(f"{ALBUM}/{name}"))
+            check(ok, f"loudness of {name!r} equals ffmpeg's momentary loudness to 0.1 LU ({detail})")
+
+        weighted = loudness_of(token, ids[WEIGHTING])
+        mean = lambda lo, hi: sum(weighted[lo:hi]) / (hi - lo) if len(weighted) >= hi else math.nan
+        lifts = (mean(25, 36) - mean(5, 16), mean(45, 56) - mean(5, 16))
+        check(abs(lifts[0] - 4.02) <= 0.2 and abs(lifts[1] + 10.40) <= 0.2,
+              f"loudness is K-weighted: 6 kHz reads +4.02 dB and 25 Hz -10.40 dB against 440 Hz at the same level "
+              f"(got {lifts[0]:+.2f}, {lifts[1]:+.2f})")
+
         quoted = samples_of(token, ids[QUOTED])
         check(len(quoted) == 40 and between(quoted[:20], 0.69, 0.71) and between(quoted[20:], 0.19, 0.21),
               f"spaces, quotes and a colon in the name; the louder channel wins (got {len(quoted)}: {quoted[:2]} ... {quoted[-2:]})")
@@ -314,6 +391,8 @@ def main() -> int:
         check(seen == 0 and status == 404, f"404 for a user without access to the library (sees {seen} tracks, got {status})")
         status, _ = waveform(None, ids[LOUD], auth=False)
         check(status == 401, f"401 without a token (got {status})")
+        statuses = (loudness(second_token, ids[LOUD])[0], loudness(None, ids[LOUD], auth=False)[0], loudness(token, album)[0])
+        check(statuses == (404, 401, 404), f"loudness: 404 for a user without access, 401 without a token, 404 for the album (got {statuses})")
 
         before = samples_of(token, ids[CHANGING])
         on_media(FFMPEG, "-nostdin", "-v", "error", "-y", *CHANGED, f"{ALBUM}/{CHANGING}")
@@ -323,6 +402,8 @@ def main() -> int:
         run_task(token)
         after = samples_of(token, ids[CHANGING])
         check(len(after) == 25 and between(after, 0.89, 0.91), f"the next run analyses the new file (got {len(after)}: {after[:2]})")
+        ok, detail = matches_ffmpeg(loudness_of(token, ids[CHANGING]), ffmpeg_momentary(f"{ALBUM}/{CHANGING}"))
+        check(ok and len(loudness_of(token, ids[CHANGING])) == 25, f"... and its loudness ({detail})")
 
         removed = ids[REMOVED].replace("-", "") + ".json"
         files = data_files()
@@ -335,6 +416,8 @@ def main() -> int:
 
         if args.extra_track:
             extra = samples_of(token, ids[names[-1]])
+            ok, detail = matches_ffmpeg(loudness_of(token, ids[names[-1]]), ffmpeg_momentary(f"{ALBUM}/{names[-1]}"))
+            check(ok, f"the extra track's loudness equals ffmpeg's momentary loudness to 0.1 LU ({detail})")
             print(f"extra track: {len(extra)} samples, {len(extra) / 10:.0f} s of audio; the first run, "
                   f"which also did {len(TRACKS)} tracks of 2-6 s: {[line for line in summary if 'Computed' in line][:1]}")
     finally:

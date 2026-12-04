@@ -13,6 +13,18 @@ public static class Tunables
     /// <summary>Decimal places kept in each sample (0 to 1 of full scale).</summary>
     public const int SampleDecimals = 3;
 
+    /// <summary>
+    /// Seconds of audio in each loudness value: EBU R128's momentary loudness uses 0.4 s. Rounded
+    /// to a whole number of slices; changing it makes every stored loudness stale.
+    /// </summary>
+    public const double LoudnessWindowDuration = 0.4;
+
+    /// <summary>Loudness given to silence and anything quieter, in LUFS (BS.1770's absolute gate).</summary>
+    public const double LoudnessFloor = -70;
+
+    /// <summary>Decimal places kept in each loudness value (LUFS).</summary>
+    public const int LoudnessDecimals = 1;
+
     /// <summary>How long ffmpeg may take on one track before it is killed and the track skipped.</summary>
     public static readonly TimeSpan FfmpegTimeout = TimeSpan.FromMinutes(5);
 
