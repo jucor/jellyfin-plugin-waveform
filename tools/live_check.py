@@ -35,7 +35,7 @@ ALBUM = "MediaBrowser.Controller.Entities.Audio.MusicAlbum"
 ALWAYS_ALLOWED = {"LUFS"}
 
 PLAN = """\
-Live check of Audio Normalization for new tracks (Waveform 1.4.3.0 or later). Steps marked ACTION
+Live check of Audio Normalization for new tracks (Waveform 0.4.3.0 or later). Steps marked ACTION
 change something and are yours to do; the others only read.
 
  1. ACTION: in Dashboard > Libraries, check that the music library has "Enable LUFS scan" ticked.

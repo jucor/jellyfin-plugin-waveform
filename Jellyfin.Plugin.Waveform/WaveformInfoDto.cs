@@ -10,7 +10,7 @@ public class WaveformInfoDto
     public double SampleDuration { get; init; }
 
     /// <summary>
-    /// Gets the seconds of audio each loudness value is measured over. Present from version 1.2,
+    /// Gets the seconds of audio each loudness value is measured over. Present from version 0.2,
     /// which serves GET /Waveform/{itemId}/Loudness.
     /// </summary>
     public double LoudnessWindowDuration { get; init; }

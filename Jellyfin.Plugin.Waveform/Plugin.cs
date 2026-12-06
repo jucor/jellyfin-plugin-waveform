@@ -34,7 +34,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     /// <inheritdoc />
     public override string Description =>
-        "Computes the peaks and the loudness of every music track in a scheduled task, and serves them at "
+        "Alpha: computes the peaks and the loudness of every music track in a scheduled task, and serves them at "
         + "GET /Waveform/{itemId} and GET /Waveform/{itemId}/Loudness. GET /Waveform/Info tells an app the plugin is there. "
         + "The task runs after each library scan and, unless turned off on this page, a minute after new tracks arrive, "
         + "when Jellyfin's own Audio Normalization is also started for them.";

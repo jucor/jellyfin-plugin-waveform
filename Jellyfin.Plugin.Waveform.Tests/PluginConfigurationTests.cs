@@ -29,7 +29,7 @@ public sealed class PluginConfigurationTests : IDisposable
     [Fact]
     public void TheSettingsFileOfAnOlderVersionGivesBothOptionsOn()
     {
-        // Before 1.4 the plugin's settings were Jellyfin's empty BasePluginConfiguration.
+        // Before 0.4 the plugin's settings were Jellyfin's empty BasePluginConfiguration.
         _xml.SerializeToFile(new BasePluginConfiguration(), _plugin.ConfigurationFilePath);
         Assert.Contains("<BasePluginConfiguration", File.ReadAllText(_plugin.ConfigurationFilePath), StringComparison.Ordinal);
 

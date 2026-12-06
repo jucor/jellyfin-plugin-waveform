@@ -34,7 +34,7 @@ LLM-developed projects to say.
   own `/MediaSegments/{itemId}`), it is not a music track, or it has not been analysed since its
   file last changed. A client should then fall back to a plain seek bar.
 
-`GET /Waveform/{itemId}/Loudness` (from version 1.2), for signed-in users:
+`GET /Waveform/{itemId}/Loudness` (from version 0.2), for signed-in users:
 
 ```json
 {"SampleDuration": 0.1, "WindowDuration": 0.4, "Samples": [-31.2, -14.8, -9.6, -9.9, ...]}
@@ -48,7 +48,7 @@ LLM-developed projects to say.
 - Loudness follows what a listener hears, where peaks follow the signal: on a loud master the
   peaks sit near full scale almost everywhere, while the loudness still shows a quieter intro or
   breakdown. Turning it into a height on screen is left to the app.
-- **404** in the same cases as the waveform, and for a track analysed by version 1.1 until the
+- **404** in the same cases as the waveform, and for a track analysed by version 0.1 until the
   task has run again (its peaks are still served meanwhile).
 - About 5 bytes a value, about 15 KB for 5 minutes, kept next to the peaks in the plugin's
   database.
@@ -60,10 +60,10 @@ whatever the user may see:
 {"SampleDuration": 0.1, "LoudnessWindowDuration": 0.4}
 ```
 
-(camelCase with the same `Accept` header). Version 1.1 answered without
+(camelCase with the same `Accept` header). Version 0.1 answered without
 `LoudnessWindowDuration`: its presence says the loudness route exists. A client asks it once per server to learn whether
 the plugin is there, and need not ask for each track: a server without it answers 404 (and
-version 1.0.0.0 of the plugin, 400). A 401 or 403 says the session itself is refused (expired
+version 0.0.0.0 of the plugin, 400). A 401 or 403 says the session itself is refused (expired
 token, the user's access schedule), not that the plugin is missing, so it is worth asking again
 later.
 
@@ -76,7 +76,7 @@ cannot collide with them.
   every 24 hours, or on demand from the dashboard; its schedule is edited there like any other
   task's. A fresh install runs it an hour after the server starts (Jellyfin's rule for interval
   tasks that never ran). **It is also queued after every full library scan** (an
-  `ILibraryPostScanTask`), and **one minute after new music tracks arrive** (from 1.4, unless
+  `ILibraryPostScanTask`), and **one minute after new music tracks arrive** (from 0.4, unless
   turned off: see [Settings](#settings)), so a track added to the library is analysed minutes
   later rather than at the next scheduled run. Jellyfin starts a queued task at once if it is
   idle; if it is running, the request waits until the next task to end, any task, and is then
@@ -117,9 +117,9 @@ cannot collide with them.
   check reads the stamps only, not the samples. Jellyfin's own database takes no tables from
   plugins, so the plugin keeps its own file, as Jellyfin's Playback Reporting plugin does; it
   uses the server's own Microsoft.Data.Sqlite, so nothing is bundled.
-- Versions 1.1 and 1.2 kept one JSON file per track in the same folder. Version 1.3.0.0 moved
-  them into the database once; from 1.3.1.0 they are no longer read, so upgrade from 1.2 through
-  1.3.0.0 (or let 1.3.1.0 analyse the library afresh).
+- Versions 0.1 and 0.2 kept one JSON file per track in the same folder. Version 0.3.0.0 moved
+  them into the database once; from 0.3.1.0 they are no longer read, so upgrade from 0.2 through
+  0.3.0.0 (or let 0.3.1.0 analyse the library afresh).
 - A damaged database (SQLite reports it corrupt, or not a database) is renamed
   `waveforms.db.damaged-<time>` by the next run, which starts a new one: only computed data is
   lost, and computed again. One deleted while the server runs is created again. A database that
@@ -139,7 +139,7 @@ plugin's decode against two ways of getting 100 ms envelopes with ffmpeg filters
 | `astats` 100 ms peaks | 4.7 - 5.1 s | 1.2 s |
 
 On the Mac, the whole task (that track plus five short ones and a broken file) took 0.5 s inside
-Jellyfin 12.3; the plugin itself has not been timed on the Synology. Version 1.2 also measures the
+Jellyfin 12.3; the plugin itself has not been timed on the Synology. Version 0.2 also measures the
 loudness, in the plugin, from the same decode: the task over the e2e library with a 6 min 19 s
 MP3 still took 0.5 s on the Mac.
 
@@ -149,8 +149,8 @@ MP3 still took 0.5 s on the Mac.
 
 Jellyfin runs post-scan hooks only at the end of a full library scan
 (`LibraryManager.PerformLibraryValidation`). A folder moved into the library is picked up by the
-realtime monitor, whose refresh of that one folder never reaches them, so before 1.4 its tracks
-waited for the next daily scan. From 1.4 the plugin listens for new music tracks
+realtime monitor, whose refresh of that one folder never reaches them, so before 0.4 its tracks
+waited for the next daily scan. From 0.4 the plugin listens for new music tracks
 (`ILibraryManager.ItemAdded`, items of kind `Audio`: the tracks the task analyses; a file in a
 books library is an `AudioBook` and does not count) and, once the library has been quiet for
 **60 s** (no new track, no tags being saved, no scan or folder refresh going), starts:
@@ -276,7 +276,7 @@ again, not cancelled otherwise, a failed cancel logged, repeated cancels warned,
 logged once, other items and
 audiobooks ignored, settings read when the run is due, each option on and off, Audio
 Normalization missing, failures logged and never thrown, nothing once stopped, nothing done but
-queueing tasks), the settings file (one from before 1.4, an option turned off), the settings
+queueing tasks), the settings file (one from before 0.4, an option turned off), the settings
 page's markup, the clean-up, the endpoints' 404 cases and
 `/Waveform/Info`.
 
@@ -299,15 +299,27 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_1.4.2.0/` on the server and copy
-   `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of any older
-   version (`Waveform_1.4.1.0/`), so the server does not load two.
+2. Create `<config>/plugins/Waveform_0.4.3.0/` on the server and copy
+   `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of every other
+   version, `Waveform_1.*` ones included (see [Versions](#versions)), so the server does not load
+   two.
 3. Restart Jellyfin. The plugin shows as **Waveform** under Dashboard → Plugins, and the task
    under Scheduled Tasks → Library.
 
 To remove it, delete that folder and restart; the waveforms stay in
 `<config>/plugins/Jellyfin.Plugin.Waveform/` until deleted by hand. `tools/deploy.sh` does the
 install or removal (`--remove`) on the author's own server.
+
+## Versions
+
+The plugin is **alpha**: its versions are 0.x. The builds numbered 1.0.0.0 to 1.4.2.0 are the
+same line, to be read with major 0 (1.3.0.0 is 0.3.0.0); this README uses the 0.x numbers
+throughout. Jellyfin loads the highest version of a plugin it finds and deletes the folders of
+older ones at startup (`PluginManager.DiscoverPlugins`), so a `Waveform_1.*` folder left beside
+`Waveform_0.4.3.0` would win and get the new one deleted: remove them first, as
+`tools/deploy.sh` does before it restarts Jellyfin. The settings file
+(`plugins/configurations/Jellyfin.Plugin.Waveform.xml`) and the data folder
+(`plugins/Jellyfin.Plugin.Waveform/`) carry no version and are kept.
 
 ## Licence
 
