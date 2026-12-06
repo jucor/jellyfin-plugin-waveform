@@ -72,10 +72,10 @@ public class WaveformTask : IScheduledTask
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         var clock = Stopwatch.StartNew();
-        // Rounds: a library scan that ends while a long run goes on cannot queue another run
-        // (Jellyfin drops a queued task that is still running), so before ending, the run looks
-        // at the library again for tracks added meanwhile. A track tried once is not tried again
-        // in the same run.
+        // Rounds: a library scan that ends while a long run goes on may not get another run
+        // (Jellyfin drops a queued task still running when some other task ends first), so before
+        // ending, the run looks at the library again for tracks added meanwhile. A track tried
+        // once is not tried again in the same run.
         var tried = new HashSet<Guid>();
         IReadOnlyList<BaseItem> tracks;
         int analysed = 0, failed = 0, round = 0;
