@@ -180,9 +180,10 @@ books library is an `AudioBook` and does not count) and, once the library has be
 - With the volume option on, Audio Normalization is **cancelled** whenever a track or album with
   no level yet is saved while it runs (`ItemUpdated`, raised after the save), and queued again
   once the library is quiet. It saves, whole, the copy it read of every track and album it
-  measured, so any save made meanwhile would be undone: the tags of new tracks being read, a tag
-  fix or lyrics written into a file (the realtime monitor then refreshes that one track, with no
-  folder refresh to see), an edit in the dashboard. Its own saves raise no `ItemUpdated`.
+  measured, so a save of that item made meanwhile would be undone: the tags of new tracks being
+  read, a tag fix written into a file (the realtime monitor then refreshes that one track, with
+  no folder refresh to see), an edit in the dashboard. Lyrics are kept elsewhere
+  (`MediaStreamInfos`), which it never writes. Its own saves raise no `ItemUpdated`.
   Cancelled, it saves nothing more (in Jellyfin 12.3 each save checks the token before writing,
   `ItemPersistenceService.UpdateOrInsertItems`, and ffmpeg's output is read with it); the levels
   it measured since its last save are measured again by the next run. Starting it, or a folder
@@ -256,10 +257,15 @@ box itself: 2 CPUs and 6 GB per container, no swap, one step at a time under
 `/tmp/wf-heavy.lock`.
 `tools/test_deploy.sh` tests `tools/deploy.sh` with stand-ins for ssh, curl and systemctl.
 `tools/live_check.py` checks on the NAS, reading only, that Audio Normalization started for new
-tracks changes nothing in Jellyfin's database but the levels: it copies `jellyfin.db` before and
-after, compares the album's and its tracks' rows and artists and genres (`ItemValuesMap`), and
-lists the plugin's and the task's lines in the log; `plan` prints the steps, marking those that
-are yours to do. `uv run --no-project python tools/test_live_check.py` tests it with a stand-in ssh.
+tracks changes nothing in Jellyfin's database but the levels and keeps a title edited while it
+runs. It copies `jellyfin.db` to `/tmp/wf-live/<name>` (yours alone, outside the repository: the
+database holds tokens and API keys), counts the backlog a run would measure, compares an
+album's and its tracks' rows with every table a save rewrites (artists and genres in
+`ItemValuesMap`, provider ids, images, locked fields, ancestors), requires an expected edit with
+`--expect TRACK:COLUMN=VALUE`, and checks the log for a cancel, a new queue and a completed run
+(`--require-cancel`). `plan` prints the steps, marking those that are yours to do, and ends by
+deleting the copies. `uv run --no-project python tools/test_live_check.py` tests it with a
+stand-in ssh.
 
 The unit tests cover the peak computation, the loudness computation (BS.1770's tabulated filter
 coefficients at 48 kHz, EBU Tech 3341's 1 kHz calibration tone at 48 and 44.1 kHz, the window's
@@ -299,7 +305,7 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_0.4.3.0/` on the server and copy
+2. Create `<config>/plugins/Waveform_0.4.4.0/` on the server and copy
    `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of every other
    version, `Waveform_1.*` ones included (see [Versions](#versions)), so the server does not load
    two.
@@ -316,7 +322,7 @@ The plugin is **alpha**: its versions are 0.x. The builds numbered 1.0.0.0 to 1.
 same line, to be read with major 0 (1.3.0.0 is 0.3.0.0); this README uses the 0.x numbers
 throughout. Jellyfin loads the highest version of a plugin it finds and deletes the folders of
 older ones at startup (`PluginManager.DiscoverPlugins`), so a `Waveform_1.*` folder left beside
-`Waveform_0.4.3.0` would win and get the new one deleted: remove them first, as
+`Waveform_0.4.4.0` would win and get the new one deleted: remove them first, as
 `tools/deploy.sh` does before it restarts Jellyfin. The settings file
 (`plugins/configurations/Jellyfin.Plugin.Waveform.xml`) and the data folder
 (`plugins/Jellyfin.Plugin.Waveform/`) carry no version and are kept.
