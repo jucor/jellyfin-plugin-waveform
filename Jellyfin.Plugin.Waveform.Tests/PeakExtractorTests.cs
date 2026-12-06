@@ -58,10 +58,30 @@ public sealed class PeakExtractorTests : IDisposable
     private PeakExtractor FakeFfmpeg(string script, TimeSpan? timeout = null)
         => TestAudio.FakeFfmpeg(_dir, script, timeout ?? TimeSpan.FromSeconds(30));
 
-    private static bool IsGone(int pid)
+    private static bool IsGone(int pid) => IsGone($"/proc/{pid}/status");
+
+    private static bool IsGone(string status)
     {
-        var status = $"/proc/{pid}/status";
-        return !File.Exists(status) || File.ReadLines(status).Any(l => l.StartsWith("State:", StringComparison.Ordinal) && l.Contains('Z', StringComparison.Ordinal));
+        try
+        {
+            return File.ReadLines(status).Any(l => l.StartsWith("State:", StringComparison.Ordinal) && l.Contains('Z', StringComparison.Ordinal));
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // Already reaped, before or during the read.
+            return true;
+        }
+    }
+
+    [Fact]
+    public void AProcessReapedWhileItsStatusIsReadIsGone()
+    {
+        // The process can be reaped between the check that its status file exists and the read:
+        // a link to a missing file stands in for that moment.
+        var status = Path.Combine(_dir, "status");
+        File.CreateSymbolicLink(status, Path.Combine(_dir, "reaped"));
+
+        Assert.True(IsGone(status));
     }
 
     [Fact]
