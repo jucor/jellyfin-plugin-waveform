@@ -256,14 +256,19 @@ When the Mac is away, `tools/local.sh test|build|e2e` runs the same steps in Doc
 box itself: 2 CPUs and 6 GB per container, no swap, one step at a time under
 `/tmp/wf-heavy.lock`.
 `tools/test_deploy.sh` tests `tools/deploy.sh` with stand-ins for ssh, curl and systemctl.
-`tools/live_check.py` checks on the NAS, reading only, that Audio Normalization started for new
-tracks changes nothing in Jellyfin's database but the levels and keeps a title edited while it
-runs. It copies `jellyfin.db` to `/tmp/wf-live/<name>` (yours alone, outside the repository: the
-database holds tokens and API keys), counts the backlog a run would measure, compares an
-album's and its tracks' rows with every table a save rewrites (artists and genres in
+`tools/live_check.py` checks on the NAS that Audio Normalization started for new tracks changes
+nothing in Jellyfin's database but the levels and keeps a title edited while it runs. On the NAS
+it only reads, but for one temp file: SQLite's online backup writes a consistent copy of
+`jellyfin.db` into the NAS's `/tmp/wf-snap` (as plex, the database opened read-only), which is
+copied to `/tmp/wf-live/<name>` here (yours alone, outside the repository: the database holds
+tokens and API keys) and deleted there. Copying the files themselves never gave a consistent
+copy while Jellyfin wrote. It counts the backlog a run would measure, compares an
+album's and its tracks' rows (the JSON in `Data` key by key, so that an allowed
+`DateLastSaved` is allowed there too) with every table a save rewrites (artists and genres in
 `ItemValuesMap`, provider ids, images, locked fields, ancestors), requires an expected edit with
 `--expect TRACK:COLUMN=VALUE`, and checks the log for a cancel, a new queue and a completed run
-(`--require-cancel`). `plan` prints the steps, marking those that are yours to do, and ends by
+(`--require-cancel`), in both the log file's form (names quoted) and the console's.
+`plan` prints the steps, marking those that are yours to do, and ends by
 deleting the copies. `uv run --no-project python tools/test_live_check.py` tests it with a
 stand-in ssh.
 

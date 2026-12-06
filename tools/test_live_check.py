@@ -33,13 +33,14 @@ def make_db(path: str, lufs: tuple[float | None, float | None, float | None] = (
             track_name: str = "Premier", artists: tuple[str, ...] = ("Quatuor Test", "Jazz"),
             gain: float | None = None, musicbrainz: str = "9f0e5a7c-0000-4000-8000-00000000abcd",
             cover: str = "/media/music/Quatuor Test/Album d'essai/folder.jpg", cover_id: str = "7B7B7B7B-1111-4222-8333-444455556666",
-            locked: bool = True, ancestor: bool = True) -> None:
+            locked: bool = True, ancestor: bool = True,
+            data: str = '{"HasLyrics":false,"DateLastSaved":"2026-12-06T22:55:59.3003166Z","Size":7340032}') -> None:
     """A jellyfin.db with the tables a save of an item rewrites: an album, its two tracks (the
     second may carry a gain from its tags), and another track elsewhere."""
     con = sqlite3.connect(path)
     con.executescript("""
         CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Name TEXT, ParentId TEXT, Album TEXT,
-                                Artists TEXT, LUFS REAL, NormalizationGain REAL, DateModified TEXT);
+                                Artists TEXT, LUFS REAL, NormalizationGain REAL, DateModified TEXT, Data TEXT);
         CREATE TABLE ItemValues (ItemValueId TEXT PRIMARY KEY, Type INTEGER, Value TEXT, CleanValue TEXT);
         CREATE TABLE ItemValuesMap (ItemValueId TEXT, ItemId TEXT);
         CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT);
@@ -49,12 +50,12 @@ def make_db(path: str, lufs: tuple[float | None, float | None, float | None] = (
         CREATE TABLE AncestorIds (ItemId TEXT, ParentItemId TEXT);
     """)
     rows = [
-        (ALBUM_ID, ALBUM, "Album d'essai", None, None, "Quatuor Test", lufs[0], None, "2026-12-01 10:00:00"),
-        (TRACK_1, AUDIO, track_name, ALBUM_ID, "Album d'essai", "Quatuor Test", lufs[1], None, "2026-12-01 10:00:00"),
-        (TRACK_2, AUDIO, "Second", ALBUM_ID, "Album d'essai", "Quatuor Test", lufs[2], gain, "2026-12-01 10:00:00"),
-        (OTHER, AUDIO, "Elsewhere", OTHER, "Other", "Someone", None, None, "2026-12-01 10:00:00"),
+        (ALBUM_ID, ALBUM, "Album d'essai", None, None, "Quatuor Test", lufs[0], None, "2026-12-01 10:00:00", None),
+        (TRACK_1, AUDIO, track_name, ALBUM_ID, "Album d'essai", "Quatuor Test", lufs[1], None, "2026-12-01 10:00:00", data),
+        (TRACK_2, AUDIO, "Second", ALBUM_ID, "Album d'essai", "Quatuor Test", lufs[2], gain, "2026-12-01 10:00:00", "not json"),
+        (OTHER, AUDIO, "Elsewhere", OTHER, "Other", "Someone", None, None, "2026-12-01 10:00:00", None),
     ]
-    con.executemany("INSERT INTO BaseItems VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    con.executemany("INSERT INTO BaseItems VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
     con.execute("INSERT INTO BaseItemProviders VALUES (?, 'MusicBrainzTrack', ?)", (TRACK_1, musicbrainz))
     con.execute("INSERT INTO BaseItemImageInfos VALUES (?, X'0102', '2026-12-01 10:00:00', 500, 0, ?, ?, 500)", (cover_id, ALBUM_ID, cover))
     if locked:
@@ -81,15 +82,21 @@ class LiveCheckTest(unittest.TestCase):
         os.makedirs(os.path.join(t, "bin"))
         self.ssh_log = os.path.join(t, "ssh.log")
         self.refused = os.path.join(t, "refused.txt")
-        # Only nas_optiplex, only reads, run here on the stand-in /volume2 without the sudo.
+        # Only nas_optiplex; reads, and the online backup's temp file in the NAS's /tmp/wf-snap
+        # only; run here on stand-in folders, without the sudo, the NAS's python3 being this one.
         with open(os.path.join(t, "bin", "ssh"), "w") as f:
             f.write(textwrap.dedent(f"""\
                 #!/usr/bin/env bash
                 echo "$*" >> "{self.ssh_log}"
                 [ "$1" = nas_optiplex ] || {{ echo "host $1" >> "{self.refused}"; exit 99; }}
                 cmd=${{2//\\/volume2\\//{self.nas}/volume2/}}
+                cmd=${{cmd//\\/tmp\\/wf-snap/{self.nas}/tmp/wf-snap}}
                 cmd=${{cmd#sudo -n -u plex }}
+                snap="{self.nas}/tmp/wf-snap"
                 case $cmd in
+                  "mkdir -p $snap && chmod 1777 $snap") exec bash -c "$cmd" ;;
+                  "rm -f $snap/"*) [[ $cmd != *..* && $cmd != *' '*' '*' '* ]] && exec bash -c "$cmd" ;;
+                  "python3 - "*" $snap/"*) exec bash -c "{sys.executable} ${{cmd#python3 }}" ;;
                   *'>'*|*' rm '*|*' mv '*|*' cp '*|*'tee '*) echo "$2" >> "{self.refused}"; exit 99 ;;
                   cat\\ *|stat\\ *|test\\ *|grep\\ *) exec bash -c "$cmd" ;;
                   *) echo "$2" >> "{self.refused}"; exit 99 ;;
@@ -134,8 +141,30 @@ class LiveCheckTest(unittest.TestCase):
         self.assertEqual(con.execute("SELECT LUFS FROM BaseItems WHERE Id = ?", (TRACK_1,)).fetchone(), (-10.25,))
         con.close()
         self.no_writes_on_the_nas()
+        # One consistent copy by SQLite's online backup on the NAS, not the files copied while
+        # Jellyfin writes; its temp file is gone afterwards.
         with open(self.ssh_log) as f:
-            self.assertIn("sudo -n -u plex cat", f.read())
+            sent = f.read()
+        self.assertIn("sudo -n -u plex python3 - ", sent)
+        self.assertNotIn("jellyfin.db-wal", sent)
+        self.assertEqual(os.listdir(os.path.join(self.nas, "tmp", "wf-snap")), [])
+
+    def test_a_snapshot_has_what_is_still_in_the_write_ahead_log(self) -> None:
+        nas_db = os.path.join(self.config, "data", "jellyfin.db")
+        make_db(nas_db)
+        writer = sqlite3.connect(nas_db)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("UPDATE BaseItems SET LUFS = -7.75 WHERE Id = ?", (TRACK_2,))
+        writer.commit()  # in the WAL only, Jellyfin still running
+        try:
+            r = self.run_tool("snapshot", "during")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            con = sqlite3.connect(os.path.join(self.live, "during", "jellyfin.db"))
+            self.assertEqual(con.execute("SELECT LUFS FROM BaseItems WHERE Id = ?", (TRACK_2,)).fetchone(), (-7.75,))
+            con.close()
+        finally:
+            writer.close()
 
     def test_only_levels_changed_passes(self) -> None:
         before, after = self.snapshots({}, {"lufs": (-8.5, -9.25, -10.75)})
@@ -171,6 +200,21 @@ class LiveCheckTest(unittest.TestCase):
                 r = self.run_tool("diff", before, after, "--album", "Album d'essai")
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn(table, r.stdout)
+
+    def test_a_save_seen_only_in_the_data_blob_can_be_allowed(self) -> None:
+        # BaseItems.Data is JSON that repeats DateLastSaved: each save changes it.
+        saved = '{"HasLyrics":false,"DateLastSaved":"2026-12-06T22:57:19.6193188Z","Size":7340032}'
+        before, after = self.snapshots({}, {"data": saved})
+        r = self.run_tool("diff", before, after, "--album", "Album d'essai", "--allow", "DateLastSaved")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Data.DateLastSaved", r.stdout)
+
+    def test_any_other_change_in_the_data_blob_fails(self) -> None:
+        lost = '{"HasLyrics":true,"DateLastSaved":"2026-12-06T22:57:19.6193188Z","Size":7340032}'
+        before, after = self.snapshots({}, {"data": lost})
+        r = self.run_tool("diff", before, after, "--album", "Album d'essai", "--allow", "DateLastSaved")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Data.HasLyrics: False -> True", r.stdout)
 
     def test_an_image_saved_again_under_a_new_id_is_no_change(self) -> None:
         before, after = self.snapshots({}, {"cover_id": "8C8C8C8C-1111-4222-8333-444455556666"})
@@ -218,7 +262,7 @@ class LiveCheckTest(unittest.TestCase):
             self.QUEUED.format("18:02:00", 25),
             self.CANCEL.format("18:02:30", "18:02:30"),
             self.TASK.format("18:02:31", "Cancelled"),
-            self.QUEUED.format("18:04:00", 0),
+            "[2026-12-06 18:04:00.000 +00:00] [INF] [9] Jellyfin.Plugin.Waveform.NewTrackWatcher: Audio Normalization was cancelled while it ran, then the library quiet for 60 s: queued Audio Normalization again",
             self.TASK.format("18:05:00", "Completed"))
         r = self.run_tool("log", "--since", "2026-12-06 18:00", "--require-cancel")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -226,6 +270,18 @@ class LiveCheckTest(unittest.TestCase):
         self.assertNotIn("Something else", r.stdout)
         self.assertIn("queued: 2, cancelled: 1, completed: 1", r.stdout)
         self.no_writes_on_the_nas()
+
+    def test_the_log_files_quoted_names_count_too(self) -> None:
+        # Jellyfin's log file quotes the names its console (docker logs) prints bare: real lines
+        # of the 0.4.4.0 trial.
+        self.write_log(
+            '[2026-12-06 22:57:04.212 +00:00] [INF] [41] Jellyfin.Plugin.Waveform.NewTrackWatcher: 25 music tracks added, then the library quiet for 60 s: queued "Audio Normalization"',
+            '[2026-12-06 22:57:19.665 +00:00] [INF] [62] Jellyfin.Plugin.Waveform.NewTrackWatcher: Cancelled "Audio Normalization" (cancel 1 since it last completed, the first at 2026-12-06 22:57:19Z): "Hall of the Mountain King (edited)" was saved while it ran, and could have been written back as it was before. It runs again once the library is quiet',
+            '[2026-12-06 22:58:19.671 +00:00] [INF] [12] Jellyfin.Plugin.Waveform.NewTrackWatcher: 0 music tracks added, then the library quiet for 60 s: queued "Audio Normalization"',
+            '[2026-12-06 22:59:11.004 +00:00] [INF] [12] Emby.Server.Implementations.ScheduledTasks.TaskManager: "Audio Normalization" Completed after 0 minute(s) and 51 seconds')
+        r = self.run_tool("log", "--since", "2026-12-06 22:50", "--require-cancel")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("queued: 2, cancelled: 1, completed: 1", r.stdout)
 
     def test_a_trial_with_no_cancel_proves_nothing(self) -> None:
         self.write_log(self.QUEUED.format("18:02:00", 25), self.TASK.format("18:05:00", "Completed"))
@@ -245,7 +301,7 @@ class LiveCheckTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertGreaterEqual(r.stdout.count("ACTION"), 2)
         for step in ("snapshot pre", "backlog pre", "edit its title in the dashboard", "--require-cancel",
-                     "--expect", "--require-levels", "rm -rf /tmp/wf-live"):
+                     "--expect", "--require-levels", "rm -rf /tmp/wf-live", "refresh its parent folder", "as julien"):
             self.assertIn(step, r.stdout)
 
     def test_copies_stay_out_of_the_repository(self) -> None:

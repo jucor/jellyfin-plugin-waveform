@@ -1,8 +1,9 @@
 """Live check, on the NAS, that Audio Normalization started for new tracks changes nothing in
 Jellyfin's database but the levels (LUFS), keeps an edit made while it runs, and that the plugin's
-runs, cancels and the task's completions show in the log. Every command it sends the NAS only
-reads (`sudo -n -u plex` cat, stat, test, grep); the steps that change anything are printed by
-`plan` for a person to do.
+runs, cancels and the task's completions show in the log. On the NAS it only reads, but for one
+temp file: a snapshot has SQLite's online backup write a consistent copy of the database into
+the NAS's /tmp/wf-snap (as plex, the database opened read-only), copies it over and deletes it.
+The steps that change anything else are printed by `plan` for a person to do.
 
 Copies of the database hold device tokens and API keys: they go to /tmp/wf-live/<name>, outside
 the repository and readable by you alone (WAVEFORM_LIVE_DIR moves it); delete them when done.
@@ -22,6 +23,7 @@ tools/test_live_check.py tests it without the NAS.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -35,6 +37,19 @@ CONFIG = os.environ.get("WAVEFORM_JELLYFIN_CONFIG", "/volume2/docker/jellyfin/co
 DB = f"{CONFIG}/data/jellyfin.db"  # the official image's data folder (/config/data)
 LOGS = f"{CONFIG}/log"
 LIVE = os.environ.get("WAVEFORM_LIVE_DIR", "/tmp/wf-live")
+NAS_TMP = "/tmp/wf-snap"  # on the NAS: a tmpfs, 1777 so that plex can write there and you read
+# Run on the NAS as plex, script on stdin: python3 - SRC DST. SQLite's online backup gives one
+# consistent copy while Jellyfin keeps writing (WAL readers do not block writers).
+BACKUP = """\
+import os, sqlite3, sys
+src, dst = sys.argv[1], sys.argv[2]
+s = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+d = sqlite3.connect(dst)
+s.backup(d, pages=4096)
+d.close(); s.close()
+os.chmod(dst, 0o640)
+print("BACKUP_OK", os.path.getsize(dst))
+"""
 AUDIO = "MediaBrowser.Controller.Entities.Audio.Audio"
 ALBUM = "MediaBrowser.Controller.Entities.Audio.MusicAlbum"
 # What Audio Normalization writes (AudioNormalizationTask: a.LUFS, t.LUFS); nothing else may change.
@@ -49,7 +64,7 @@ ITEM_TABLES = {
 }
 
 PLAN = """\
-Live check of Audio Normalization for new tracks (Waveform 0.4.4.0 or later). Steps marked ACTION
+Live check of Audio Normalization for new tracks (Waveform 0.4.5.0 or later). Steps marked ACTION
 change something and are yours to do; the others only read. Copies go to /tmp/wf-live (yours
 alone: they hold tokens and API keys).
 
@@ -64,7 +79,12 @@ alone: they hold tokens and API keys).
  3. ACTION: Dashboard > Libraries: the music library has "Enable LUFS scan" ticked.
  4. ACTION: Dashboard > Plugins > Waveform: tick "Measure the volume level of new music tracks",
             Save. Note the time:  date -u '+%Y-%m-%d %H:%M'
- 5. ACTION: move the album folder into the music library; wait until its tracks show in Jellyfin.
+ 5. ACTION: move the album folder into the music library, as julien (the staging folder
+            /volume1/music/tmp is julien's: plex gets Permission denied); wait until its tracks
+            show in Jellyfin. An album whose artist has no other album in the library is not
+            found by refreshing the artist (ProviderManager.RefreshArtist only goes through the
+            folders of albums already linked to it): refresh its parent folder instead (for
+            example Downloaded, from the dashboard).
  6.         take the first copy at once (the plugin waits a quiet minute before queueing):
               tools/live_check.py snapshot before
  7.         watch the log until it says "queued Audio Normalization":
@@ -86,17 +106,17 @@ alone: they hold tokens and API keys).
 """
 
 
-def read_on_nas(verb: str, *args: str, ok: tuple[int, ...] = (0,)) -> bytes:
-    """Runs one read-only command on the NAS, as the user that owns Jellyfin's files."""
-    command = " ".join(["sudo -n -u plex", verb, *map(shlex.quote, args)])
-    r = subprocess.run(["ssh", HOST, command], capture_output=True)
+def on_nas(command: str, ok: tuple[int, ...] = (0,), stdin: bytes | None = None) -> bytes:
+    """Runs one command on the NAS and returns its standard output."""
+    r = subprocess.run(["ssh", HOST, command], capture_output=True, input=stdin)
     if r.returncode not in ok:
         sys.exit(f"on {HOST}: {command}\n{r.stderr.decode(errors='replace')}")
     return r.stdout
 
 
-def exists(path: str) -> bool:
-    return subprocess.run(["ssh", HOST, f"sudo -n -u plex test -f {shlex.quote(path)}"], capture_output=True).returncode == 0
+def read_on_nas(verb: str, *args: str, ok: tuple[int, ...] = (0,)) -> bytes:
+    """Runs one read-only command on the NAS, as the user that owns Jellyfin's files."""
+    return on_nas(" ".join(["sudo -n -u plex", verb, *map(shlex.quote, args)]), ok)
 
 
 def place(name: str) -> str:
@@ -105,7 +125,8 @@ def place(name: str) -> str:
 
 
 def snapshot(name: str) -> None:
-    """Copies jellyfin.db and its write-ahead log; again if either changed during the copy."""
+    """A consistent copy of jellyfin.db, by SQLite's online backup on the NAS: copying the files
+    themselves never gives one while Jellyfin writes."""
     dest = place(name)
     if os.path.exists(dest) and os.listdir(dest):
         sys.exit(f"{dest} is not empty: use another name")
@@ -114,25 +135,22 @@ def snapshot(name: str) -> None:
         os.chmod(LIVE, 0o700)
     os.makedirs(dest, mode=0o700, exist_ok=True)
     os.chmod(dest, 0o700)
-    files = [DB, DB + "-wal", DB + "-shm"]
-    for attempt in range(1, 6):
-        present = [f for f in files if exists(f)]
-        stamp = read_on_nas("stat", "-c", "%n %s %y", *present)
-        for f in present:
-            target = os.path.join(dest, os.path.basename(f))
-            with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
-                out.write(read_on_nas("cat", f))
-        if read_on_nas("stat", "-c", "%n %s %y", *present) == stamp:
-            break
-        print(f"the database changed during copy {attempt}; copying again", file=sys.stderr)
-        time.sleep(2)
-    else:
-        sys.exit("the database kept changing while copied: try again when Jellyfin is quieter")
-    with sqlite3.connect(os.path.join(dest, "jellyfin.db")) as con:
+    temp = f"{NAS_TMP}/jellyfin-{os.getpid()}-{re.sub(r'[^A-Za-z0-9._-]', '_', os.path.basename(dest))}.db"
+    on_nas(f"mkdir -p {NAS_TMP} && chmod 1777 {NAS_TMP}")
+    try:
+        out = on_nas(f"sudo -n -u plex python3 - {shlex.quote(DB)} {shlex.quote(temp)}", stdin=BACKUP.encode())
+        if b"BACKUP_OK" not in out:
+            sys.exit(f"the backup on the NAS said: {out.decode(errors='replace')}")
+        target = os.path.join(dest, "jellyfin.db")
+        with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(on_nas(f"cat {shlex.quote(temp)}"))
+    finally:
+        on_nas(f"sudo -n -u plex rm -f {shlex.quote(temp)}")
+    with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as con:
         check = con.execute("PRAGMA quick_check").fetchone()[0]
     if check != "ok":
         sys.exit(f"the copy is damaged ({check}): take it again")
-    print(f"copied {', '.join(os.path.basename(f) for f in present)} to {dest}")
+    print(f"copied jellyfin.db to {dest}")
 
 
 def items(con: sqlite3.Connection, album_names: list[str], album_ids: list[str]) -> dict[str, dict]:
@@ -178,6 +196,17 @@ def table_rows(con: sqlite3.Connection, table: str, ids: list[str]) -> dict[str,
     return found
 
 
+def json_changes(old: str | None, new: str | None) -> list[tuple[str, object, object]] | None:
+    """The keys that differ between two JSON objects, or None if either is not one."""
+    try:
+        a, b = json.loads(old or "{}"), json.loads(new or "{}")
+    except ValueError:
+        return None
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return None
+    return [(k, a.get(k), b.get(k)) for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)]
+
+
 def parse_expect(spec: str) -> tuple[str, str, str]:
     """TRACK:COLUMN=VALUE, the track by its id or its name in the first copy."""
     left, sep, value = spec.partition("=")
@@ -220,10 +249,18 @@ def diff(before_name: str, after_name: str, album_names: list[str], album_ids: l
             continue
         print(f"{label} [{i}]: LUFS {old['LUFS']} -> {new['LUFS']}")
         for column in sorted(old.keys() | new.keys()):
-            if old.get(column) != new.get(column):
-                ok = column in allowed or column in expected.get(i, {})
-                print(f"    {column}: {old.get(column)!r} -> {new.get(column)!r}{'  (allowed)' if ok else ''}")
-                problems += not ok
+            if old.get(column) == new.get(column):
+                continue
+            if column == "Data" and (keys := json_changes(old.get(column), new.get(column))) is not None:
+                # A JSON blob that repeats some columns (DateLastSaved): compared key by key.
+                for key, was, now in keys:
+                    ok = key in allowed
+                    print(f"    Data.{key}: {was!r} -> {now!r}{'  (allowed)' if ok else ''}")
+                    problems += not ok
+                continue
+            ok = column in allowed or column in expected.get(i, {})
+            print(f"    {column}: {old.get(column)!r} -> {new.get(column)!r}{'  (allowed)' if ok else ''}")
+            problems += not ok
         for column, value in expected.get(i, {}).items():
             found = new.get(column)
             if str(found) != value:
@@ -261,8 +298,12 @@ def backlog(name: str) -> None:
     print(f"with neither level nor gain: {counts.get(AUDIO, 0)} tracks, {counts.get(ALBUM, 0)} albums")
 
 
+# Jellyfin's log file quotes the names its console (docker logs) prints bare: both count.
 LOG_LINES = re.compile(
-    r"Jellyfin\.Plugin\.Waveform|Audio Normalization (Completed|Cancelled|Failed) after|Calculating LUFS for album|Failed to find LUFS value")
+    r'Jellyfin\.Plugin\.Waveform|Audio Normalization"? (Completed|Cancelled|Failed) after|Calculating LUFS for album|Failed to find LUFS value')
+QUEUED = re.compile(r'queued "?Audio Normalization"?')
+CANCELLED = re.compile(r'Cancelled "?Audio Normalization"?')
+COMPLETED = re.compile(r'Audio Normalization"? Completed after')
 
 
 def log(since: str, require_cancel: bool) -> int:
@@ -270,9 +311,9 @@ def log(since: str, require_cancel: bool) -> int:
     out = read_on_nas("grep", "-h", "-E", LOG_LINES.pattern, "-r", LOGS, ok=(0, 1)).decode(errors="replace")
     lines = sorted(line for line in out.splitlines() if line[1:17] >= since[:16])
     print("\n".join(lines))
-    kinds = ["queued" if "queued Audio Normalization" in line
-             else "cancelled" if "Cancelled Audio Normalization" in line
-             else "completed" if "Audio Normalization Completed after" in line
+    kinds = ["queued" if QUEUED.search(line)
+             else "cancelled" if CANCELLED.search(line)
+             else "completed" if COMPLETED.search(line)
              else "" for line in lines]
     print(f"\nqueued: {kinds.count('queued')}, cancelled: {kinds.count('cancelled')}, completed: {kinds.count('completed')}")
     if not require_cancel:
