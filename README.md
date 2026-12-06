@@ -17,6 +17,23 @@ changes.
 **Developed with Claude Code** (Anthropic's Claude Opus 5.5), as Jellyfin's community rules ask
 LLM-developed projects to say.
 
+## Install
+
+The plugin is **alpha** (versions 0.x) and needs **Jellyfin 12.3 or newer**: its `targetAbi` is
+12.3.0.0, and Jellyfin leaves out of its catalogue any version whose `targetAbi` is above its own.
+
+1. In the dashboard, open **Plugins**, then **Manage Repositories**, and add a **New
+   Repository**: name it `Waveform`, with the **Repository URL**
+   `https://raw.githubusercontent.com/jucor/jellyfin-plugin-waveform/main/manifest.json`.
+2. Under **Plugins**, **Available**, pick **Waveform** and install it.
+3. Restart Jellyfin. The plugin is then listed as installed, and its settings are under
+   Dashboard → Plugins → Waveform.
+
+(The labels are those of the Jellyfin 12.3 web client.) New versions are not installed by
+themselves: the plugin's `meta.json` turns auto-update off, and Jellyfin keeps that setting;
+install a new version from **Available** when one is listed. Without the repository, see
+[Install by hand](#install-by-hand).
+
 ## What it serves
 
 `GET /Waveform/{itemId}`, for signed-in users (any Jellyfin token):
@@ -256,6 +273,14 @@ When the Mac is away, `tools/local.sh test|build|e2e` runs the same steps in Doc
 box itself: 2 CPUs and 6 GB per container, no swap, one step at a time under
 `/tmp/wf-heavy.lock`.
 `tools/test_deploy.sh` tests `tools/deploy.sh` with stand-ins for ssh, curl and systemctl.
+`tools/release.sh VERSION` builds, zips the DLL and `meta.json` at the zip's root (Jellyfin
+unpacks it into `plugins/Waveform_VERSION`), lists the version first in `manifest.json` with the
+zip's MD5 (the checksum Jellyfin checks) and `meta.json`'s changelog, and prints the public steps:
+the GitHub release `vVERSION` with the zip, a check that the asset serves the same bytes, then
+the commit and push of `manifest.json`. With `--publish` it runs them. The DLL carries the commit
+it was built from (its informational version ends in `+<commit>`), so a release is built at the
+commit it is tagged at, and `manifest.json` is committed after it. `tools/test_release.sh` tests
+it with stand-ins for git, gh and curl.
 `tools/live_check.py` checks on the NAS that Audio Normalization started for new tracks changes
 nothing in Jellyfin's database but the levels and keeps a title edited while it runs. On the NAS
 it only reads, but for one temp file: SQLite's online backup writes a consistent copy of
