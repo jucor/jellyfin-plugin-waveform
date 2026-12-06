@@ -15,7 +15,11 @@ shift
 exec 9>>/tmp/wf-heavy.lock
 flock 9
 nuget=$HOME/.cache/wf-nuget
-sdk='mcr.microsoft.com/dotnet/sdk:10.0'
+# The .NET 10 SDK image, pinned so that a rebuild at a release's tag gives the same DLL. To move
+# it: docker pull mcr.microsoft.com/dotnet/sdk:10.0, then put the digest that
+# docker image inspect --format '{{index .RepoDigests 0}}' mcr.microsoft.com/dotnet/sdk:10.0
+# prints in tools/local.sh and tools/mac.sh, in a commit of its own.
+sdk='mcr.microsoft.com/dotnet/sdk:10.0@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff'
 
 echo "tree: $(git -C "$here" rev-parse --short HEAD)$([ -z "$(git -C "$here" status --porcelain)" ] || echo ' + uncommitted changes')"
 mkdir -p "$nuget"

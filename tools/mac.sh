@@ -16,7 +16,11 @@ rsync -a --delete --exclude bin/ --exclude obj/ --exclude dist/ --exclude out/ -
 
 # OrbStack's docker and its credential helper live there, not on ssh's PATH.
 pre='export PATH=$HOME/.orbstack/bin:/opt/homebrew/bin:$PATH;'
-sdk='mcr.microsoft.com/dotnet/sdk:10.0'
+# The .NET 10 SDK image, pinned so that a rebuild at a release's tag gives the same DLL. To move
+# it: docker pull mcr.microsoft.com/dotnet/sdk:10.0, then put the digest that
+# docker image inspect --format '{{index .RepoDigests 0}}' mcr.microsoft.com/dotnet/sdk:10.0
+# prints in tools/local.sh and tools/mac.sh, in a commit of its own.
+sdk='mcr.microsoft.com/dotnet/sdk:10.0@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff'
 run_sdk="docker run --rm --cpus 4 -v wf-nuget:/root/.nuget/packages -v \$HOME/$remote:/src -w /src $sdk"
 
 case "$step" in
