@@ -12,7 +12,8 @@
                     <div class="verticalSection">
                         <h2 class="sectionTitle">Waveform</h2>
                         <p>When music tracks are added to the library, for example an album folder moved in, and then
-                            no other track arrives for one minute, the plugin can start these tasks for them at once,
+                            the library is quiet for one minute (no other track arriving, no scan or folder refresh
+                            going), the plugin can start these tasks for them at once,
                             rather than leave them for the next full library scan or the next daily run. Either way the
                             task Compute audio waveforms still runs after every full library scan and on its schedule
                             (Dashboard, Scheduled Tasks, Library).</p>
@@ -29,7 +30,7 @@
                             <input is="emby-checkbox" type="checkbox" id="QueueAudioNormalizationOnNewTracks" />
                             <span>Measure the volume level of new music tracks at the same time</span>
                         </label>
-                        <div class="fieldDescription checkboxFieldDescription">Runs Jellyfin's own Audio Normalization task for the new tracks; their volume level is stored in Jellyfin's database like any other track's. It only measures libraries whose option "Enable LUFS scan" is ticked. A Jellyfin bug drops a level measured alone: a single new track gets its level only when another track is measured in the same run. Unticked, the new tracks wait for that task's daily run.</div>
+                        <div class="fieldDescription checkboxFieldDescription">Runs Jellyfin's own Audio Normalization task for the new tracks; their volume level is stored in Jellyfin's database like any other track's. It only measures libraries whose option "Enable LUFS scan" is ticked. A Jellyfin bug drops a level measured alone: a single new track gets its level only when it is measured together with another track or album in the same library. Every run also measures again the tracks and albums whose measurement failed before. Unticked, the new tracks wait for that task's daily run.</div>
                     </div>
                     <button is="emby-button" type="submit" class="raised button-submit block emby-button">
                         <span>Save</span>

@@ -152,8 +152,8 @@ Jellyfin runs post-scan hooks only at the end of a full library scan
 realtime monitor, whose refresh of that one folder never reaches them, so before 1.4 its tracks
 waited for the next daily scan. From 1.4 the plugin listens for new music tracks
 (`ILibraryManager.ItemAdded`, items of kind `Audio`: the tracks the task analyses; a file in a
-books library is an `AudioBook` and does not count) and, once **60 s** have passed with no new
-track, starts:
+books library is an `AudioBook` and does not count) and, once the library has been quiet for
+**60 s** (no new track, no tags being saved, no scan or folder refresh going), starts:
 
 | Option on the settings page | Default | What it starts |
 |---|---|---|
@@ -164,21 +164,35 @@ track, starts:
   waits `LibraryMonitorDelay` after the last file change (60 s by default, 15 s on the author's
   server) and then adds all the folder's new tracks at once; the extra minute lets a copy the
   monitor split into several refreshes finish first.
-- Jellyfin adds a folder's tracks first and reads their tags afterwards. While a run is pending,
-  each saved track (`ItemUpdated`) restarts the wait too: Audio Normalization saves whole items
-  it read before measuring them, and must not overwrite tags saved meanwhile.
-- The options are read when the minute is up, so a change applies at once, with no restart.
+- Jellyfin adds a folder's tracks first and reads their tags afterwards, and Audio Normalization
+  saves whole items it read before measuring them: started too early, it would write back
+  tracks without their tags (title, artists, album, genres). So the wait also restarts on each
+  saved track or album (`ItemUpdated`) and at the end of each refresh of a folder that can hold
+  music (`IProviderManager.RefreshCompleted`), and it never ends while such a refresh is in
+  flight or a full library scan runs (`ILibraryManager.IsScanRunning`): in a full scan, or a
+  refresh of a whole folder of artists, tracks are created long before their tags are read, and
+  unchanged tracks send no update meanwhile. A scan's end raises no event, so after one the run
+  waits a whole minute seen with no scan. Both tasks wait the same way, which is simpler and
+  costs the waveforms at most a minute or two.
+- What this cannot prevent: an Audio Normalization run that is already going when another
+  folder's refresh starts can still read that folder's new tracks before their tags, and write
+  them back without. Jellyfin's own daily run has the same race with the realtime monitor.
+- The options are read when the wait ends, so a change applies at once, with no restart.
 - The plugin only starts tasks. The volume levels are measured and stored by Jellyfin itself,
   in Jellyfin's database like any other track's (`LUFS`; clients see `NormalizationGain`); the
   plugin writes no level anywhere, and its own database is unchanged. Its loudness curve
   (`/Waveform/{itemId}/Loudness`) is seek-bar data only.
 - Audio Normalization measures only the libraries whose option **Enable LUFS scan** is ticked,
-  and only tracks and albums that have no level yet.
+  and only tracks and albums that have no level yet. That includes those whose measurement
+  failed before (no level is saved for them), so **every run measures them again**: on the
+  author's server, a run with nothing new took 16 s, almost all of it re-measuring one album
+  whose measurement keeps failing. With this option each batch of new tracks costs one such run.
 - **A Jellyfin bug** (12.3, since jellyfin#14550): Audio Normalization saves its results only
-  when it measured more than one item in a library (`toSaveDbItems.Count > 1` before each save
-  in `AudioNormalizationTask.cs`). A single new track added to an album that already has its
-  level is measured and then dropped, on every run, until another track is measured in the same
-  run. A new album of several tracks is saved, the album's own level with them.
+  when it measured more than one item, tracks and albums together, in a library
+  (`toSaveDbItems.Count > 1` before each save in `AudioNormalizationTask.cs`). A single new
+  track added to an album that already has its level is measured and then dropped, on every
+  run, until it is measured together with another track or album in the same library. A new
+  album of several tracks is saved, the album's own level with them.
 
 ### Constants
 
@@ -194,7 +208,7 @@ Every other value meant to be changed is a named constant in
 | `LoudnessDecimals` | 1 | decimals kept in each loudness value |
 | `FfmpegTimeout` | 5 min | longest ffmpeg may take on one track |
 | `TaskInterval` | 24 h | default schedule of the task (the dashboard can change it) |
-| `NewTrackQuietPeriod` | 60 s | how long no music track may arrive before the tasks for new tracks start |
+| `NewTrackQuietPeriod` | 60 s | how long the library must be quiet before the tasks for new tracks start |
 
 ## Build and test
 
@@ -221,10 +235,12 @@ reader, the ffmpeg command (with a stand-in ffmpeg script: arguments as received
 failure, timeout, cancellation), the store (one database, rounding, staleness, the stamp-only
 check, a damaged or deleted database), the task (order by recent plays then newest, tracks added
 during a run, a store that cannot write, a damaged database set aside), the post-scan hook, the
-new-track watcher (one run per burst after the quiet period, tag saves that extend it, other
-items and audiobooks ignored, settings read when the run is due, each option on and off, Audio
+new-track watcher (one run per burst after the quiet period, tag and album saves that extend
+it, no run during a scan or a folder refresh nor until a quiet period after, other items and
+audiobooks ignored, settings read when the run is due, each option on and off, Audio
 Normalization missing, failures logged and never thrown, nothing once stopped, nothing done but
-queueing tasks), the settings page's markup, the clean-up, the endpoints' 404 cases and
+queueing tasks), the settings file (one from before 1.4, an option turned off), the settings
+page's markup, the clean-up, the endpoints' 404 cases and
 `/Waveform/Info`.
 
 `e2e/run_e2e.py` generates a small music library with known loud and quiet sections (an MP3,
@@ -246,9 +262,9 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_1.4.0.0/` on the server and copy
+2. Create `<config>/plugins/Waveform_1.4.1.0/` on the server and copy
    `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of any older
-   version (`Waveform_1.3.1.0/`), so the server does not load two.
+   version (`Waveform_1.4.0.0/`), so the server does not load two.
 3. Restart Jellyfin. The plugin shows as **Waveform** under Dashboard → Plugins, and the task
    under Scheduled Tasks → Library.
 
