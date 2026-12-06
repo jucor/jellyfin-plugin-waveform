@@ -103,6 +103,7 @@ public sealed class NewTrackWatcherTests
         task.SetupGet(t => t.Key).Returns(key);
         var worker = new Mock<IScheduledTaskWorker>();
         worker.SetupGet(w => w.ScheduledTask).Returns(task.Object);
+        worker.SetupGet(w => w.Name).Returns(key == "AudioNormalization" ? "Audio Normalization" : key);
         return worker;
     }
 
@@ -442,6 +443,9 @@ public sealed class NewTrackWatcherTests
         Pass(Tick);
         NormalizationQueued(Times.Once());
         WaveformsQueued(Times.Never()); // no track was added
+        // Said as a rerun, not as "0 music tracks added".
+        var queued = Assert.Single(_log.Entries, e => e.Message.Contains("queued", StringComparison.Ordinal));
+        Assert.Equal("Audio Normalization was cancelled while it ran, then the library quiet for 7 s: queued Audio Normalization again", queued.Message);
     }
 
     [Fact]

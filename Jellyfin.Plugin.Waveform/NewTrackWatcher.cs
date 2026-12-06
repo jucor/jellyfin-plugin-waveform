@@ -388,7 +388,15 @@ public sealed class NewTrackWatcher : IHostedService
         try
         {
             queue();
-            _logger.LogInformation("{Count} music tracks added, then the library quiet for {Seconds} s: queued {Task}", added, QuietPeriod.TotalSeconds, task);
+            if (added > 0)
+            {
+                _logger.LogInformation("{Count} music tracks added, then the library quiet for {Seconds} s: queued {Task}", added, QuietPeriod.TotalSeconds, task);
+            }
+            else
+            {
+                // Only Audio Normalization, run again after a cancel (CancelAudioNormalization).
+                _logger.LogInformation("{Cancelled} was cancelled while it ran, then the library quiet for {Seconds} s: queued {Task} again", task, QuietPeriod.TotalSeconds, task);
+            }
         }
 #pragma warning disable CA1031 // As above; and one task failing must not stop the other.
         catch (Exception e)

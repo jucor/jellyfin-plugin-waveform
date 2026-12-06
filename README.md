@@ -310,7 +310,7 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_0.4.4.0/` on the server and copy
+2. Create `<config>/plugins/Waveform_0.4.5.0/` on the server and copy
    `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of every other
    version, `Waveform_1.*` ones included (see [Versions](#versions)), so the server does not load
    two.
@@ -327,7 +327,7 @@ The plugin is **alpha**: its versions are 0.x. The builds numbered 1.0.0.0 to 1.
 same line, to be read with major 0 (1.3.0.0 is 0.3.0.0); this README uses the 0.x numbers
 throughout. Jellyfin loads the highest version of a plugin it finds and deletes the folders of
 older ones at startup (`PluginManager.DiscoverPlugins`), so a `Waveform_1.*` folder left beside
-`Waveform_0.4.4.0` would win and get the new one deleted: remove them first, as
+`Waveform_0.4.5.0` would win and get the new one deleted: remove them first, as
 `tools/deploy.sh` does before it restarts Jellyfin. The settings file
 (`plugins/configurations/Jellyfin.Plugin.Waveform.xml`) and the data folder
 (`plugins/Jellyfin.Plugin.Waveform/`) carry no version and are kept.
