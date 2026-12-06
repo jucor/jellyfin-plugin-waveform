@@ -46,4 +46,11 @@ public static class Tunables
     /// ended, or Audio Normalization still running) before the log says what holds them, once.
     /// </summary>
     public static readonly TimeSpan HeldRunWarning = TimeSpan.FromMinutes(30);
+
+    /// <summary>
+    /// From which cancel in a row (with no completed run between) the log reports cancelling Audio
+    /// Normalization as a warning rather than as information: cancelled again and again, it would
+    /// never give the new tracks their levels.
+    /// </summary>
+    public const int CancelsBeforeWarning = 3;
 }

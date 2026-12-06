@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data.Enums;
 using Jellyfin.Data.Events;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
@@ -27,6 +28,9 @@ public sealed class NewTrackWatcherTests
     // Not Tunables.HeldRunWarning either.
     private static readonly TimeSpan HeldWarning = TimeSpan.FromMinutes(3);
 
+    // Nor Tunables.CancelsBeforeWarning.
+    private const int CancelWarning = 2;
+
     private readonly Mock<ILibraryManager> _library = new();
     private readonly Mock<ITaskManager> _tasks = new();
     private readonly Mock<IProviderManager> _providers = new();
@@ -35,6 +39,7 @@ public sealed class NewTrackWatcherTests
     private readonly PluginConfiguration _settings = new() { QueueWaveformsOnNewTracks = true, QueueAudioNormalizationOnNewTracks = false };
     private readonly Mock<IScheduledTaskWorker> _normalization = Worker("AudioNormalization");
     private readonly NewTrackWatcher _watcher;
+    private readonly HashSet<Guid> _music = new();
     private bool _scanning;
     private TaskState _normalizationState = TaskState.Idle;
 
@@ -43,6 +48,8 @@ public sealed class NewTrackWatcherTests
         _tasks.SetupGet(t => t.ScheduledTasks).Returns(new[] { Worker("RefreshLibrary").Object, _normalization.Object });
         _library.SetupGet(l => l.IsScanRunning).Returns(() => _scanning);
         _normalization.SetupGet(w => w.State).Returns(() => _normalizationState);
+        _library.Setup(l => l.GetContentType(It.IsAny<BaseItem>()))
+            .Returns((BaseItem i) => _music.Contains(i.Id) ? CollectionType.music : CollectionType.movies);
         _watcher = Watcher(_library.Object, _tasks.Object, _providers.Object);
     }
 
@@ -51,6 +58,7 @@ public sealed class NewTrackWatcherTests
         {
             QuietPeriod = Quiet,
             HeldWarningAfter = HeldWarning,
+            CancelsBeforeWarning = CancelWarning,
             Time = _time,
             Settings = () => _settings,
         };
@@ -68,6 +76,20 @@ public sealed class NewTrackWatcherTests
 
         _time.Advance(span);
     }
+
+    // A folder inside a music library.
+    private T InMusic<T>(T folder)
+        where T : BaseItem
+    {
+        _music.Add(folder.Id);
+        return folder;
+    }
+
+    private void Completes(Mock<IScheduledTaskWorker> worker, TaskCompletionStatus status) =>
+        _tasks.Raise(
+            t => t.TaskCompleted += null,
+            worker.Object,
+            new TaskCompletionEventArgs(worker.Object, new TaskResult { Key = worker.Object.ScheduledTask.Key, Status = status }));
 
     private void RefreshStarts(BaseItem folder) =>
         _providers.Raise(p => p.RefreshStarted += null, _providers.Object, new GenericEventArgs<BaseItem>(folder));
@@ -296,8 +318,8 @@ public sealed class NewTrackWatcherTests
     {
         // The realtime monitor's refresh of a folder: its tracks are created, then their tags read,
         // all before the refresh ends.
-        var downloads = new Folder { Id = Guid.NewGuid() };
-        var album = new MusicAlbum { Id = Guid.NewGuid() };
+        var downloads = InMusic(new Folder { Id = Guid.NewGuid() });
+        var album = InMusic(new MusicAlbum { Id = Guid.NewGuid() });
         await _watcher.StartAsync(CancellationToken.None);
         RefreshStarts(downloads);
         RefreshStarts(album);
@@ -318,7 +340,7 @@ public sealed class NewTrackWatcherTests
     public async Task ARefreshOfAnArtistHoldsTheRun()
     {
         // The realtime monitor usually refreshes the artist a new album folder lands in.
-        var artist = new MusicArtist { Id = Guid.NewGuid() };
+        var artist = InMusic(new MusicArtist { Id = Guid.NewGuid() });
         await _watcher.StartAsync(CancellationToken.None);
         RefreshStarts(artist);
         Add(Track());
@@ -333,9 +355,9 @@ public sealed class NewTrackWatcherTests
     [Fact]
     public async Task TheScansTopFolderEndingBeforeTheScanDoesNotShortenTheWait()
     {
-        // The root's refresh ends (LibraryManager.PerformLibraryValidation) before the post-scan
-        // tasks run, while the scan still runs.
-        var root = new AggregateFolder { Id = Guid.NewGuid() };
+        // The music library's folder ends its refresh before the scan ends: the root's refresh,
+        // and then the post-scan tasks, still go on (LibraryManager.PerformLibraryValidation).
+        var root = InMusic(new Folder { Id = Guid.NewGuid() });
         await _watcher.StartAsync(CancellationToken.None);
         _scanning = true;
         RefreshStarts(root);
@@ -354,7 +376,7 @@ public sealed class NewTrackWatcherTests
     [Fact]
     public async Task TwoRefreshesOfTheSameFolderHoldTheRunUntilBothEnd()
     {
-        var album = new MusicAlbum { Id = Guid.NewGuid() };
+        var album = InMusic(new MusicAlbum { Id = Guid.NewGuid() });
         await _watcher.StartAsync(CancellationToken.None);
         RefreshStarts(album);
         RefreshStarts(album);
@@ -395,64 +417,102 @@ public sealed class NewTrackWatcherTests
         _normalizationState = TaskState.Running;
         await _watcher.StartAsync(CancellationToken.None);
         Add(Track());
+        Update(Track()); // a track it could be holding is saved: not its business with the option off
         Pass(Quiet);
         WaveformsQueued(Times.Once());
         _tasks.Verify(t => t.Cancel(It.IsAny<IScheduledTaskWorker>()), Times.Never());
     }
 
     [Fact]
-    public async Task ARefreshStartingDuringAudioNormalizationCancelsItAndItRunsAgainLater()
+    public async Task AudioNormalizationIsCancelledWhenATrackItMayHoldIsSavedAndRunsAgainLater()
     {
-        // Its track list is read after its album pass, so a run going on could read tracks the
-        // refresh creates before their tags, and save them back without.
+        // It saves whole rows of every track it measured (those with no level yet): a tag fix or
+        // lyrics written meanwhile would be undone. Jellyfin raises ItemUpdated after the save
+        // (LibraryManager.UpdateItemsAsync); Audio Normalization's own saves raise none.
         _settings.QueueAudioNormalizationOnNewTracks = true;
         _normalizationState = TaskState.Running;
-        var album = new MusicAlbum { Id = Guid.NewGuid(), Name = "Moved in" };
         await _watcher.StartAsync(CancellationToken.None);
-        RefreshStarts(album);
+        Update(new Audio { Id = Guid.NewGuid(), Name = "Tag fixed" });
         _tasks.Verify(t => t.Cancel(_normalization.Object), Times.Once());
-        Assert.Contains(_log.Entries, e => e.Level == LogLevel.Information && e.Message.Contains("Moved in", StringComparison.Ordinal));
+        Assert.Contains(_log.Entries, e => e.Level == LogLevel.Information && e.Message.Contains("Tag fixed", StringComparison.Ordinal));
 
         _normalizationState = TaskState.Idle;
-        Pass(Quiet * 2);
-        RefreshEnds(album);
         Pass(Quiet - Tick);
         NormalizationQueued(Times.Never());
         Pass(Tick);
         NormalizationQueued(Times.Once());
+        WaveformsQueued(Times.Never()); // no track was added
     }
 
     [Fact]
-    public async Task AudioNormalizationStartingDuringARefreshIsCancelledAndRunsAgainLater()
+    public async Task AudioNormalizationIsCancelledOnlyForSavesOfItemsItMayHold()
     {
-        // Started by its own schedule or by hand while a folder's new tracks have their tags read.
         _settings.QueueAudioNormalizationOnNewTracks = true;
-        var album = new MusicAlbum { Id = Guid.NewGuid() };
-        await _watcher.StartAsync(CancellationToken.None);
-        RefreshStarts(album);
         _normalizationState = TaskState.Running;
+        await _watcher.StartAsync(CancellationToken.None);
+        // Starting, or running beside a refresh, new tracks, or saves of items it never rewrites:
+        // none of these is a reason.
         _tasks.Raise(t => t.TaskExecuting += null, _tasks.Object, new GenericEventArgs<IScheduledTaskWorker>(_normalization.Object));
+        RefreshStarts(InMusic(new MusicAlbum { Id = Guid.NewGuid() }));
+        Add(Track());
+        Update(new Audio { Id = Guid.NewGuid(), LUFS = -14.2f });
+        Update(new MusicAlbum { Id = Guid.NewGuid(), LUFS = -11.7f });
+        Update(new Movie { Id = Guid.NewGuid() });
+        Update(new AudioBook { Id = Guid.NewGuid() });
+        _tasks.Verify(t => t.Cancel(It.IsAny<IScheduledTaskWorker>()), Times.Never());
+
+        // An album with no level yet is one it may hold.
+        Update(new MusicAlbum { Id = Guid.NewGuid() });
         _tasks.Verify(t => t.Cancel(_normalization.Object), Times.Once());
-
-        // Another task starting is none of its business.
-        _tasks.Raise(t => t.TaskExecuting += null, _tasks.Object, new GenericEventArgs<IScheduledTaskWorker>(Worker("RefreshLibrary").Object));
-        _tasks.Verify(t => t.Cancel(It.IsAny<IScheduledTaskWorker>()), Times.Once());
-
-        _normalizationState = TaskState.Idle;
-        RefreshEnds(album);
-        Pass(Quiet);
-        NormalizationQueued(Times.Once());
     }
 
     [Fact]
-    public async Task NoCancellingWhenTheLoudnessOptionIsOffOrTheFolderHoldsNoMusic()
+    public async Task NoCancellingUnlessItIsRunning()
     {
+        _settings.QueueAudioNormalizationOnNewTracks = true;
+        await _watcher.StartAsync(CancellationToken.None);
+        Update(Track());
+        _normalizationState = TaskState.Cancelling;
+        Update(Track());
+        _tasks.Verify(t => t.Cancel(It.IsAny<IScheduledTaskWorker>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task ACancelThatFailsIsLoggedNeverThrown()
+    {
+        // The run may end between the check and the cancel (ScheduledTaskWorker.Cancel throws).
+        _settings.QueueAudioNormalizationOnNewTracks = true;
+        _normalizationState = TaskState.Running;
+        _tasks.Setup(t => t.Cancel(It.IsAny<IScheduledTaskWorker>())).Throws(new InvalidOperationException("not running"));
+        await _watcher.StartAsync(CancellationToken.None);
+
+        Assert.Null(Record.Exception(() => Update(Track())));
+        var warning = Assert.Single(_log.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Equal("not running", warning.Exception?.Message);
+    }
+
+    [Fact]
+    public async Task RepeatedCancelsAreWarnedAboutUntilItCompletes()
+    {
+        _settings.QueueAudioNormalizationOnNewTracks = true;
         _normalizationState = TaskState.Running;
         await _watcher.StartAsync(CancellationToken.None);
-        RefreshStarts(new MusicAlbum { Id = Guid.NewGuid() });
-        _settings.QueueAudioNormalizationOnNewTracks = true;
-        RefreshStarts(new Season { Id = Guid.NewGuid() });
-        _tasks.Verify(t => t.Cancel(It.IsAny<IScheduledTaskWorker>()), Times.Never());
+        Update(Track());
+        Update(Track());
+        Assert.Equal(
+            new[] { LogLevel.Information, LogLevel.Warning },
+            _log.Entries.Where(e => e.Message.StartsWith("Cancelled", StringComparison.Ordinal)).Select(e => e.Level));
+        Assert.Contains("cancel 2 since", _log.Entries[^1].Message, StringComparison.Ordinal);
+
+        // A cancelled or failed end is not a completion; a completed one starts the count again.
+        Completes(_normalization, TaskCompletionStatus.Cancelled);
+        Update(Track());
+        Completes(_normalization, TaskCompletionStatus.Completed);
+        Completes(Worker("RefreshLibrary"), TaskCompletionStatus.Completed);
+        Update(Track());
+        Assert.Equal(
+            new[] { LogLevel.Information, LogLevel.Warning, LogLevel.Warning, LogLevel.Information },
+            _log.Entries.Where(e => e.Message.StartsWith("Cancelled", StringComparison.Ordinal)).Select(e => e.Level));
     }
 
     [Fact]
@@ -460,7 +520,7 @@ public sealed class NewTrackWatcherTests
     {
         // A refresh whose end never comes would hold new tracks for ever: say so in the log.
         await _watcher.StartAsync(CancellationToken.None);
-        RefreshStarts(new MusicAlbum { Id = Guid.NewGuid() });
+        RefreshStarts(InMusic(new MusicAlbum { Id = Guid.NewGuid() }));
         Add(Track());
         Pass(HeldWarning - Quiet);
         Assert.DoesNotContain(_log.Entries, e => e.Level == LogLevel.Warning);
@@ -473,8 +533,11 @@ public sealed class NewTrackWatcherTests
     [Fact]
     public async Task RefreshesOfFoldersThatHoldNoMusicDoNotHoldTheRun()
     {
+        // Every library's own folder is a plain Folder (FolderResolver): only those of music
+        // libraries count, or film and subtitle downloads would hold the run.
         await _watcher.StartAsync(CancellationToken.None);
         RefreshStarts(new Season { Id = Guid.NewGuid() });
+        RefreshStarts(new Folder { Id = Guid.NewGuid() });
         Add(Track());
         _time.Advance(Quiet);
         WaveformsQueued(Times.Once());
@@ -522,14 +585,15 @@ public sealed class NewTrackWatcherTests
         library.SetupRemove(l => l.ItemAdded -= It.IsAny<EventHandler<ItemChangeEventArgs>>());
         library.SetupRemove(l => l.ItemUpdated -= It.IsAny<EventHandler<ItemChangeEventArgs>>());
         library.SetupGet(l => l.IsScanRunning).Returns(false);
+        library.Setup(l => l.GetContentType(It.IsAny<BaseItem>())).Returns(CollectionType.music);
         var providers = new Mock<IProviderManager>(MockBehavior.Strict);
         providers.SetupAdd(p => p.RefreshStarted += It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>());
         providers.SetupAdd(p => p.RefreshCompleted += It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>());
         providers.SetupRemove(p => p.RefreshStarted -= It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>());
         providers.SetupRemove(p => p.RefreshCompleted -= It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>());
         var tasks = new Mock<ITaskManager>(MockBehavior.Strict);
-        tasks.SetupAdd(t => t.TaskExecuting += It.IsAny<EventHandler<GenericEventArgs<IScheduledTaskWorker>>>());
-        tasks.SetupRemove(t => t.TaskExecuting -= It.IsAny<EventHandler<GenericEventArgs<IScheduledTaskWorker>>>());
+        tasks.SetupAdd(t => t.TaskCompleted += It.IsAny<EventHandler<TaskCompletionEventArgs>>());
+        tasks.SetupRemove(t => t.TaskCompleted -= It.IsAny<EventHandler<TaskCompletionEventArgs>>());
         tasks.Setup(t => t.QueueScheduledTask<WaveformTask>());
         tasks.SetupGet(t => t.ScheduledTasks).Returns(new[] { _normalization.Object });
         tasks.Setup(t => t.QueueScheduledTask(_normalization.Object.ScheduledTask, It.IsAny<TaskOptions>()));
@@ -548,14 +612,15 @@ public sealed class NewTrackWatcherTests
         tasks.Verify(t => t.QueueScheduledTask<WaveformTask>(), Times.Once());
         tasks.Verify(t => t.QueueScheduledTask(_normalization.Object.ScheduledTask, It.IsAny<TaskOptions>()), Times.Once());
         tasks.VerifyGet(t => t.ScheduledTasks, Times.AtLeastOnce());
-        tasks.VerifyAdd(t => t.TaskExecuting += It.IsAny<EventHandler<GenericEventArgs<IScheduledTaskWorker>>>(), Times.Once());
-        tasks.VerifyRemove(t => t.TaskExecuting -= It.IsAny<EventHandler<GenericEventArgs<IScheduledTaskWorker>>>(), Times.Once());
+        tasks.VerifyAdd(t => t.TaskCompleted += It.IsAny<EventHandler<TaskCompletionEventArgs>>(), Times.Once());
+        tasks.VerifyRemove(t => t.TaskCompleted -= It.IsAny<EventHandler<TaskCompletionEventArgs>>(), Times.Once());
         tasks.VerifyNoOtherCalls();
         library.VerifyAdd(l => l.ItemAdded += It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once());
         library.VerifyAdd(l => l.ItemUpdated += It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once());
         library.VerifyRemove(l => l.ItemAdded -= It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once());
         library.VerifyRemove(l => l.ItemUpdated -= It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once());
         library.VerifyGet(l => l.IsScanRunning, Times.AtLeastOnce());
+        library.Verify(l => l.GetContentType(album), Times.Once());
         library.VerifyNoOtherCalls();
         providers.VerifyAdd(p => p.RefreshStarted += It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>(), Times.Once());
         providers.VerifyAdd(p => p.RefreshCompleted += It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>(), Times.Once());

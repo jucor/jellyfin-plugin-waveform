@@ -22,44 +22,34 @@ namespace Jellyfin.Plugin.Waveform;
 /// scan (LibraryManager.PerformLibraryValidation).
 /// </summary>
 /// <remarks>
-/// It only queues tasks, and cancels Audio Normalization when a music folder starts refreshing
-/// under it. The waveforms are written by the waveform task, and the volume levels by Jellyfin's
-/// own task, into Jellyfin's database like any other track's.
+/// It only queues tasks, and cancels Audio Normalization when an item it may be about to write
+/// back is saved under it. The waveforms are written by the waveform task, and the volume levels
+/// by Jellyfin's own task, into Jellyfin's database like any other track's.
 /// </remarks>
 public sealed class NewTrackWatcher : IHostedService
 {
     /// <summary>Key of Jellyfin's task that measures each track's loudness (AudioNormalizationTask.Key).</summary>
     internal const string AudioNormalizationKey = "AudioNormalization";
 
-    // Folders whose refresh can create music tracks or read their tags. Other kinds (series,
-    // seasons, collections, ...) hold no music, and are refreshed often by the TV downloads.
-    private static readonly HashSet<BaseItemKind> MusicFolderKinds =
-    [
-        BaseItemKind.AggregateFolder,
-        BaseItemKind.UserRootFolder,
-        BaseItemKind.CollectionFolder,
-        BaseItemKind.Folder,
-        BaseItemKind.MusicArtist,
-        BaseItemKind.MusicAlbum,
-    ];
-
     private readonly ILibraryManager _libraryManager;
     private readonly ITaskManager _taskManager;
     private readonly IProviderManager _providerManager;
     private readonly ILogger<NewTrackWatcher> _logger;
     private readonly Lock _lock = new();
-    private readonly Dictionary<Guid, int> _refreshing = new(); // folders being refreshed, and how many times over
+    private readonly Dictionary<Guid, int> _refreshing = new(); // music folders being refreshed, and how many times over
     private ITimer? _timer;
     private int _added; // tracks added since the last run was queued
-    private bool _normalizeAgain; // Audio Normalization was cancelled for a refresh: run it again
+    private bool _normalizeAgain; // Audio Normalization was cancelled: run it again
     private bool _held; // a scan or a refresh held the run: it needs a whole quiet period without
     private DateTimeOffset? _heldSince; // when the pending run was first held
     private bool _reportedHeld;
+    private int _cancels; // of Audio Normalization since it last completed
+    private DateTimeOffset? _firstCancel;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="NewTrackWatcher"/> class.
     /// </summary>
-    /// <param name="libraryManager">Reports added and updated items, and whether a scan runs.</param>
+    /// <param name="libraryManager">Reports added and updated items, whether a scan runs, and each folder's library type.</param>
     /// <param name="taskManager">Runs, and cancels, the scheduled tasks.</param>
     /// <param name="providerManager">Reports when a folder's refresh starts and ends.</param>
     /// <param name="logger">Where each queued run, and any failure to queue it, is reported.</param>
@@ -76,6 +66,9 @@ public sealed class NewTrackWatcher : IHostedService
 
     /// <summary>Gets how long a run may be held before the log says what holds it.</summary>
     internal TimeSpan HeldWarningAfter { get; init; } = Tunables.HeldRunWarning;
+
+    /// <summary>Gets from which cancel in a row of Audio Normalization the log warns.</summary>
+    internal int CancelsBeforeWarning { get; init; } = Tunables.CancelsBeforeWarning;
 
     /// <summary>Gets the clock that times the quiet period.</summary>
     internal TimeProvider Time { get; init; } = TimeProvider.System;
@@ -95,7 +88,7 @@ public sealed class NewTrackWatcher : IHostedService
         _libraryManager.ItemUpdated += OnItemUpdated;
         _providerManager.RefreshStarted += OnRefreshStarted;
         _providerManager.RefreshCompleted += OnRefreshCompleted;
-        _taskManager.TaskExecuting += OnTaskExecuting;
+        _taskManager.TaskCompleted += OnTaskCompleted;
         return Task.CompletedTask;
     }
 
@@ -106,7 +99,7 @@ public sealed class NewTrackWatcher : IHostedService
         _libraryManager.ItemUpdated -= OnItemUpdated;
         _providerManager.RefreshStarted -= OnRefreshStarted;
         _providerManager.RefreshCompleted -= OnRefreshCompleted;
-        _taskManager.TaskExecuting -= OnTaskExecuting;
+        _taskManager.TaskCompleted -= OnTaskCompleted;
         lock (_lock)
         {
             // A callback that has not reached its check yet finds no timer and does nothing; one
@@ -148,27 +141,38 @@ public sealed class NewTrackWatcher : IHostedService
         }
     }
 
-    // Jellyfin creates a folder's new tracks first and reads their tags afterwards
-    // (Folder.ValidateChildrenInternal2), then saves the album. Audio Normalization saves whole
-    // items it read before measuring them, so it must not start while those are being saved: each
-    // save restarts the wait. Whether anything runs is decided when the wait ends.
+    // Raised after each save of an item's metadata (LibraryManager.UpdateItemsAsync): the tags
+    // of a folder's new tracks, read after the tracks were created (Folder.ValidateChildrenInternal2),
+    // then the album; a tag fix or lyrics written to a file, which the realtime monitor refreshes
+    // as that one item, raising no RefreshStarted; an edit in the dashboard. Each restarts the
+    // wait; whether anything runs is decided when it ends.
     private void OnItemUpdated(object? sender, ItemChangeEventArgs e)
     {
-        if (IsTrack(e.Item) || e.Item.GetBaseItemKind() == BaseItemKind.MusicAlbum)
+        var kind = e.Item.GetBaseItemKind();
+        if (IsTrack(e.Item) || kind == BaseItemKind.MusicAlbum)
         {
             lock (_lock)
             {
                 _timer?.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
             }
         }
+
+        // Audio Normalization measures the tracks and albums with no level yet and saves the
+        // copies it read, whole (AudioNormalizationTask.ExecuteAsync; ItemPersistenceService): one
+        // saved meanwhile would get its older copy back. Its own saves raise no ItemUpdated.
+        if ((kind == BaseItemKind.Audio || kind == BaseItemKind.MusicAlbum) && e.Item.LUFS is null)
+        {
+            CancelAudioNormalization(e.Item.Name);
+        }
     }
 
     // Raised for each folder validated recursively (Folder.ValidateChildrenInternal): the folder a
-    // refresh starts from, every subfolder, and the root during a full scan. Its tracks are
-    // created and their tags read before the refresh of that folder ends.
+    // refresh starts from, and every subfolder. Its tracks are created and their tags read before
+    // its refresh ends. Only folders of music libraries count: every library's own folder is a
+    // plain Folder (FolderResolver), and film or subtitle downloads must not hold the run.
     private void OnRefreshStarted(object? sender, GenericEventArgs<BaseItem> e)
     {
-        if (!MusicFolderKinds.Contains(e.Argument.GetBaseItemKind()))
+        if (_libraryManager.GetContentType(e.Argument) != CollectionType.music)
         {
             return;
         }
@@ -178,55 +182,30 @@ public sealed class NewTrackWatcher : IHostedService
             _refreshing[e.Argument.Id] = _refreshing.GetValueOrDefault(e.Argument.Id) + 1;
             _held = true;
         }
-
-        StopAudioNormalization(e.Argument.Name);
-    }
-
-    // Audio Normalization started by its own schedule or by hand while a music folder refreshes
-    // (raised once the run is Running: ScheduledTaskWorker.ExecuteInternal).
-    private void OnTaskExecuting(object? sender, GenericEventArgs<IScheduledTaskWorker> e)
-    {
-        if (e.Argument.ScheduledTask.Key != AudioNormalizationKey)
-        {
-            return;
-        }
-
-        lock (_lock)
-        {
-            if (_refreshing.Count == 0)
-            {
-                return;
-            }
-        }
-
-        StopAudioNormalization("a music folder");
     }
 
     private void OnRefreshCompleted(object? sender, GenericEventArgs<BaseItem> e)
     {
-        if (!MusicFolderKinds.Contains(e.Argument.GetBaseItemKind()))
-        {
-            return;
-        }
-
         lock (_lock)
         {
-            // Counted per folder, as Jellyfin may refresh the same one twice at once. A refresh
-            // that started before the plugin did ends here unseen: nothing to remove.
-            if (_refreshing.TryGetValue(e.Argument.Id, out var count))
+            // Counted per folder, as Jellyfin may refresh the same one twice at once. One not
+            // counted at its start (not music, or started before the plugin) has nothing to remove.
+            if (!_refreshing.TryGetValue(e.Argument.Id, out var count))
             {
-                if (count > 1)
-                {
-                    _refreshing[e.Argument.Id] = count - 1;
-                }
-                else
-                {
-                    _refreshing.Remove(e.Argument.Id);
-                }
+                return;
+            }
+
+            if (count > 1)
+            {
+                _refreshing[e.Argument.Id] = count - 1;
+            }
+            else
+            {
+                _refreshing.Remove(e.Argument.Id);
             }
 
             // The last refresh just ended: a whole quiet period from now. Not during a scan,
-            // though: its root ends before the post-scan tasks run (PerformLibraryValidation),
+            // though: its folders end before the post-scan tasks run (PerformLibraryValidation),
             // and the scan's own end raises no event, so that wait starts once a check sees it
             // over (OnQuiet).
             if (_refreshing.Count == 0 && !_libraryManager.IsScanRunning)
@@ -238,12 +217,22 @@ public sealed class NewTrackWatcher : IHostedService
         }
     }
 
-    // Audio Normalization lists a library's tracks after its album pass
-    // (AudioNormalizationTask.ExecuteAsync), so a run during a refresh could read the tracks it
-    // creates before their tags, and save them back without. Cancelled, it saves nothing more: each
-    // save checks the token before writing (ItemPersistenceService.UpdateOrInsertItems), and ffmpeg's
-    // output is read with it. Only while the option is on, since the plugin then runs it again.
-    private void StopAudioNormalization(string folder)
+    private void OnTaskCompleted(object? sender, TaskCompletionEventArgs e)
+    {
+        if (e.Task.ScheduledTask.Key == AudioNormalizationKey && e.Result.Status == TaskCompletionStatus.Completed)
+        {
+            lock (_lock)
+            {
+                _cancels = 0;
+                _firstCancel = null;
+            }
+        }
+    }
+
+    // Only while the volume option is on, since the plugin then runs it again. Cancelled, it saves
+    // nothing more: each save checks the token before writing (ItemPersistenceService.
+    // UpdateOrInsertItems), and ffmpeg's output is read with it.
+    private void CancelAudioNormalization(string item)
     {
         try
         {
@@ -254,8 +243,14 @@ public sealed class NewTrackWatcher : IHostedService
             }
 
             _taskManager.Cancel(worker);
+            int cancels;
+            DateTimeOffset first;
             lock (_lock)
             {
+                _cancels++;
+                _firstCancel ??= Time.GetUtcNow();
+                cancels = _cancels;
+                first = _firstCancel.Value;
                 if (_timer is not null)
                 {
                     _normalizeAgain = true;
@@ -263,17 +258,21 @@ public sealed class NewTrackWatcher : IHostedService
                 }
             }
 
-            _logger.LogInformation(
-                "Cancelled {Task}: {Folder} is refreshing, and its new tracks may not have their tags yet. It runs again once the library is quiet",
+            // Cancelled again and again, it would never complete: say so.
+            _logger.Log(
+                cancels >= CancelsBeforeWarning ? LogLevel.Warning : LogLevel.Information,
+                "Cancelled {Task} (cancel {Count} since it last completed, the first at {First:u}): {Item} was saved while it ran, and could have been written back as it was before. It runs again once the library is quiet",
                 worker.Name,
-                folder);
+                cancels,
+                first,
+                item);
         }
-#pragma warning disable CA1031 // An event handler must not throw into the refresh.
+#pragma warning disable CA1031 // An event handler must not throw into the save.
         catch (Exception ex)
 #pragma warning restore CA1031
         {
             // Includes a run that ended between the check and the cancel (ScheduledTaskWorker.Cancel).
-            _logger.LogWarning(ex, "Could not cancel Audio Normalization while {Folder} refreshes", folder);
+            _logger.LogWarning(ex, "Could not cancel Audio Normalization after {Item} was saved", item);
         }
     }
 
