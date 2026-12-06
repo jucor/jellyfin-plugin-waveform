@@ -30,4 +30,14 @@ public static class Tunables
 
     /// <summary>How often the scheduled task runs, unless changed in the dashboard.</summary>
     public static readonly TimeSpan TaskInterval = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// How long no music track may be added (or have its tags saved) before the tasks for new
+    /// tracks are queued. Jellyfin's realtime monitor already waits LibraryMonitorDelay (60 s by
+    /// default, 15 s on the author's server) after the last file change before refreshing a folder,
+    /// and then adds all its new tracks at once. One minute more lets a copy that the monitor
+    /// split into several refreshes, and the reading of the new tracks' tags, finish first, so an
+    /// album gives one run rather than several.
+    /// </summary>
+    public static readonly TimeSpan NewTrackQuietPeriod = TimeSpan.FromSeconds(60);
 }

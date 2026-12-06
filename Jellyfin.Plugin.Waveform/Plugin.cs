@@ -9,13 +9,13 @@ namespace Jellyfin.Plugin.Waveform;
 /// <summary>
 /// Serves the waveform of each music track, for apps that draw it as a seek bar.
 /// </summary>
-public class Plugin : BasePlugin<BasePluginConfiguration>
+public class Plugin : BasePlugin<PluginConfiguration>
 {
     /// <summary>
     /// Initializes a new instance of the <see cref="Plugin"/> class.
     /// </summary>
     /// <param name="applicationPaths">Server paths.</param>
-    /// <param name="xmlSerializer">Serializer for the (empty) settings file.</param>
+    /// <param name="xmlSerializer">Serializer for the settings file.</param>
     public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer)
         : base(applicationPaths, xmlSerializer)
     {

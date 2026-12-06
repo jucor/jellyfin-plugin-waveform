@@ -21,5 +21,6 @@ public class ServiceRegistrator : IPluginServiceRegistrator
             Tunables.SampleDecimals));
         serviceCollection.AddSingleton<PeakExtractor>();
         serviceCollection.AddHostedService<WaveformCleanup>();
+        serviceCollection.AddHostedService<NewTrackWatcher>();
     }
 }

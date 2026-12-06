@@ -12,6 +12,8 @@
     <PackageReference Include="Jellyfin.Controller" Version="12.3.0" />
     <!-- With its native SQLite: the server supplies it at runtime, the tests do not run in it. -->
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
+    <!-- FakeTimeProvider: timers that fire when the test advances the clock. -->
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="Moq" Version="4.20.72" />
     <PackageReference Include="xunit" Version="2.9.3" />
