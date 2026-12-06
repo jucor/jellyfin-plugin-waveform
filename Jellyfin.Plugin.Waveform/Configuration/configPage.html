@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Waveform</title>
+</head>
+<body>
+    <div id="WaveformConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-button,emby-checkbox">
+        <div data-role="content">
+            <div class="content-primary">
+                <form id="WaveformConfigForm">
+                    <div class="verticalSection">
+                        <h2 class="sectionTitle">Waveform</h2>
+                        <p>When music tracks are added to the library, for example an album folder moved in, and then
+                            no other track arrives for one minute, the plugin can start these tasks for them at once,
+                            rather than leave them for the next full library scan or the next daily run. Either way the
+                            task Compute audio waveforms still runs after every full library scan and on its schedule
+                            (Dashboard, Scheduled Tasks, Library).</p>
+                    </div>
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label>
+                            <input is="emby-checkbox" type="checkbox" id="QueueWaveformsOnNewTracks" />
+                            <span>Compute the waveforms of new music tracks one minute after they arrive</span>
+                        </label>
+                        <div class="fieldDescription checkboxFieldDescription">Starts the task Compute audio waveforms for the new tracks, so a music app can draw their seek bar within minutes. Unticked, they wait for the next library scan or daily run.</div>
+                    </div>
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label>
+                            <input is="emby-checkbox" type="checkbox" id="QueueAudioNormalizationOnNewTracks" />
+                            <span>Measure the volume level of new music tracks at the same time</span>
+                        </label>
+                        <div class="fieldDescription checkboxFieldDescription">Runs Jellyfin's own Audio Normalization task for the new tracks; their volume level is stored in Jellyfin's database like any other track's. It only measures libraries whose option "Enable LUFS scan" is ticked. A Jellyfin bug drops a level measured alone: a single new track gets its level only when another track is measured in the same run. Unticked, the new tracks wait for that task's daily run.</div>
+                    </div>
+                    <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+                        <span>Save</span>
+                    </button>
+                </form>
+            </div>
+        </div>
+        <script type="text/javascript">
+            (function () {
+                var pluginId = '6460bde7-334e-47fa-b25d-f5c662e0333a';
+                var page = document.querySelector('#WaveformConfigPage');
+
+                page.addEventListener('pageshow', function () {
+                    Dashboard.showLoadingMsg();
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        page.querySelector('#QueueWaveformsOnNewTracks').checked = config.QueueWaveformsOnNewTracks;
+                        page.querySelector('#QueueAudioNormalizationOnNewTracks').checked = config.QueueAudioNormalizationOnNewTracks;
+                        Dashboard.hideLoadingMsg();
+                    });
+                });
+
+                page.querySelector('#WaveformConfigForm').addEventListener('submit', function (e) {
+                    e.preventDefault();
+                    Dashboard.showLoadingMsg();
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        config.QueueWaveformsOnNewTracks = page.querySelector('#QueueWaveformsOnNewTracks').checked;
+                        config.QueueAudioNormalizationOnNewTracks = page.querySelector('#QueueAudioNormalizationOnNewTracks').checked;
+                        ApiClient.updatePluginConfiguration(pluginId, config).then(Dashboard.processPluginConfigurationUpdateResult);
+                    });
+                    return false;
+                });
+            })();
+        </script>
+    </div>
+</body>
+</html>

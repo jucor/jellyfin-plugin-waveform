@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Model.Plugins;
@@ -9,7 +10,7 @@ namespace Jellyfin.Plugin.Waveform;
 /// <summary>
 /// Serves the waveform of each music track, for apps that draw it as a seek bar.
 /// </summary>
-public class Plugin : BasePlugin<PluginConfiguration>
+public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
     /// <summary>
     /// Initializes a new instance of the <see cref="Plugin"/> class.
@@ -35,4 +36,17 @@ public class Plugin : BasePlugin<PluginConfiguration>
     public override string Description =>
         "Computes the peaks and the loudness of every music track in a scheduled task, and serves them at "
         + "GET /Waveform/{itemId} and GET /Waveform/{itemId}/Loudness. GET /Waveform/Info tells an app the plugin is there.";
+
+    /// <inheritdoc />
+    public IEnumerable<PluginPageInfo> GetPages()
+    {
+        return new[]
+        {
+            new PluginPageInfo
+            {
+                Name = Name,
+                EmbeddedResourcePath = GetType().Namespace + ".Configuration.configPage.html",
+            },
+        };
+    }
 }
