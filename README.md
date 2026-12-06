@@ -177,19 +177,32 @@ books library is an `AudioBook` and does not count) and, once the library has be
   Normalization is still running: queued then, it would be parked and started the moment that
   run ends, past every check (`TaskManager.ExecuteQueuedTasks`). Both tasks wait the same way,
   which is simpler and costs the waveforms a minute or two.
-- With the volume option on, Audio Normalization is **cancelled** when a music folder starts
-  refreshing while it runs, or when it starts (on its own schedule, or by hand) while one is
-  refreshing, and queued again once the library is quiet: it lists each library's tracks after
-  its album pass, so it could read the refresh's new tracks before their tags. Cancelled, it
-  saves nothing more (in Jellyfin 12.3 each save checks the token before writing,
+- With the volume option on, Audio Normalization is **cancelled** whenever a track or album with
+  no level yet is saved while it runs (`ItemUpdated`, raised after the save), and queued again
+  once the library is quiet. It saves, whole, the copy it read of every track and album it
+  measured, so any save made meanwhile would be undone: the tags of new tracks being read, a tag
+  fix or lyrics written into a file (the realtime monitor then refreshes that one track, with no
+  folder refresh to see), an edit in the dashboard. Its own saves raise no `ItemUpdated`.
+  Cancelled, it saves nothing more (in Jellyfin 12.3 each save checks the token before writing,
   `ItemPersistenceService.UpdateOrInsertItems`, and ffmpeg's output is read with it); the levels
-  it measured since its last save are measured again by the next run. A save already past that
-  check when the cancel lands still completes, with items read before the refresh began.
-- Limits: with the volume option off, the plugin leaves Audio Normalization alone, so Jellyfin's
-  own daily run keeps its race with the realtime monitor. Only refreshes of folders that can
-  hold music count (not series, seasons, collections). A refresh that never reports its end
-  would hold the tasks for good: after 30 min (`HeldRunWarning`) the log says once what holds
-  them.
+  it measured since its last save are measured again by the next run. Starting it, or a folder
+  refresh beside it, is no reason by itself: only saves of what it may write back are.
+- Cancels in a row are logged as information, then as warnings from the third
+  (`CancelsBeforeWarning`) until a run completes, so a run cancelled again and again shows.
+- Limits:
+  - A save of Audio Normalization already past its token check when the cancel lands still
+    completes. It holds what it read before; if a tag save landed between that check and its
+    write, that tag is undone. The window is one database write.
+  - With the volume option off, the plugin leaves Audio Normalization alone, so Jellyfin's own
+    daily run keeps its race with tag saves.
+  - Only refreshes of folders in music libraries hold the run (`GetContentType` is `music`):
+    every library's own folder is a plain `Folder`, and films or subtitles must not hold it.
+    Tracks in mixed-content libraries are still protected by the cancel, not by the hold.
+  - Jellyfin saves a folder's own row before it reports the folder's refresh
+    (`ProviderManager.RefreshItem`): for an album with no level, that save cancels a run, or
+    restarts the wait, like any other.
+  - A refresh that never reports its end would hold the tasks for good: after 30 min
+    (`HeldRunWarning`) the log says once what holds them.
 - The options are read when the wait ends, so a change applies at once, with no restart.
 - The plugin only starts tasks. The volume levels are measured and stored by Jellyfin itself,
   in Jellyfin's database like any other track's (`LUFS`; clients see `NormalizationGain`); the
@@ -223,6 +236,7 @@ Every other value meant to be changed is a named constant in
 | `TaskInterval` | 24 h | default schedule of the task (the dashboard can change it) |
 | `NewTrackQuietPeriod` | 60 s | how long the library must be quiet before the tasks for new tracks start |
 | `HeldRunWarning` | 30 min | how long those tasks may be held before the log says what holds them |
+| `CancelsBeforeWarning` | 3 | from which cancel in a row of Audio Normalization the log warns |
 
 ## Build and test
 
@@ -241,6 +255,11 @@ When the Mac is away, `tools/local.sh test|build|e2e` runs the same steps in Doc
 box itself: 2 CPUs and 6 GB per container, no swap, one step at a time under
 `/tmp/wf-heavy.lock`.
 `tools/test_deploy.sh` tests `tools/deploy.sh` with stand-ins for ssh, curl and systemctl.
+`tools/live_check.py` checks on the NAS, reading only, that Audio Normalization started for new
+tracks changes nothing in Jellyfin's database but the levels: it copies `jellyfin.db` before and
+after, compares the album's and its tracks' rows and artists and genres (`ItemValuesMap`), and
+lists the plugin's and the task's lines in the log; `plan` prints the steps, marking those that
+are yours to do. `uv run --no-project python tools/test_live_check.py` tests it with a stand-in ssh.
 
 The unit tests cover the peak computation, the loudness computation (BS.1770's tabulated filter
 coefficients at 48 kHz, EBU Tech 3341's 1 kHz calibration tone at 48 and 44.1 kHz, the window's
@@ -251,8 +270,10 @@ check, a damaged or deleted database), the task (order by recent plays then newe
 during a run, a store that cannot write, a damaged database set aside), the post-scan hook, the
 new-track watcher (one run per burst after the quiet period, tag and album saves that extend
 it, no run during a scan (its root ending first included), an artist's or another folder's
-refresh, nor until a quiet period after, two refreshes of one folder, Audio Normalization still
-running, cancelled when a refresh overlaps it and run again, a long hold logged once, other items and
+refresh, only in music libraries, nor until a quiet period after, two refreshes of one folder,
+Audio Normalization still running, cancelled when a track or album it may hold is saved and run
+again, not cancelled otherwise, a failed cancel logged, repeated cancels warned, a long hold
+logged once, other items and
 audiobooks ignored, settings read when the run is due, each option on and off, Audio
 Normalization missing, failures logged and never thrown, nothing once stopped, nothing done but
 queueing tasks), the settings file (one from before 1.4, an option turned off), the settings
