@@ -1,68 +1,62 @@
 #!/usr/bin/env bash
-# Test of tools/release.sh that never reaches the network nor builds: git, gh and curl are
-# stand-ins first on PATH, tools/local.sh is a stand-in that writes dist/, and the repository is a
-# temp copy of the files release.sh reads.
+# Test of tools/release.sh that never reaches the network nor builds. git is the real one, on a
+# temp repository whose origin is a temp bare repository (hooks make its push or a commit fail on
+# demand); gh and curl are stand-ins that keep releases in a temp folder; tools/local.sh is a
+# stand-in that writes a DLL naming the commit it was built at, as the real build embeds it.
 # Run from anywhere: tools/test_release.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 repo=$t/repo
+origin=$t/origin.git
 version=9.8.7.6   # matches no real version
-sha=0123456789abcdef0123456789abcdef01234567
 url=https://github.com/jucor/jellyfin-plugin-waveform/releases/download/v$version/waveform_$version.zip
 fails=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
+g() { git -C "$repo" "$@"; }
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
-mkdir -p "$t/bin" "$repo/tools"
-cp "$here/tools/release.sh" "$repo/tools/"
-# What tools/local.sh build leaves: the DLL and meta.json in dist/ (out/ emptied first).
-cat > "$repo/tools/local.sh" <<EOF
-#!/usr/bin/env bash
-[ "\$1" = build ] || exit 2
-echo build >> "$t/build.log"
-rm -rf "$repo/out" "$repo/dist"; mkdir -p "$repo/dist"
-printf 'the plugin %s' "\$(cat "$t/dll")" > "$repo/dist/Jellyfin.Plugin.Waveform.dll"
-cp "$repo/meta.json" "$repo/dist/"
-EOF
-chmod +x "$repo/tools/local.sh"
-
-# git: a clean tree whose HEAD is on origin/main, unless $t/dirty or $t/unpushed say otherwise;
-# fetch, add, commit and push are only logged.
-cat > "$t/bin/git" <<EOF
-#!/usr/bin/env bash
-[ "\$1" = -C ] && shift 2
-echo "\$*" >> "$t/git.log"
-case "\$1" in
-  status) [ -e "$t/dirty" ] && echo ' M README.md'; exit 0 ;;
-  rev-parse) echo $sha ;;
-  merge-base) [ -e "$t/unpushed" ] && exit 1; exit 0 ;;
-  fetch|add|commit|push) exit 0 ;;
-  *) echo "git \$*" >> "$t/refused.txt"; exit 99 ;;
-esac
-EOF
-# gh: only release create, whose asset it "uploads" where the curl stand-in serves it.
+mkdir -p "$t/bin"
+# gh: release view/create/upload on releases kept in $t/gh/<tag>/. create makes the tag in the
+# bare origin at --target only if the tag is not there yet, as the real gh does.
 cat > "$t/bin/gh" <<EOF
 #!/usr/bin/env bash
-echo "\$*" >> "$t/gh.log"
-[ "\$1 \$2" = "release create" ] || { echo "gh \$*" >> "$t/refused.txt"; exit 99; }
-cp "\$4" "$t/served"
-[ -e "$t/tamper" ] && echo tampered >> "$t/served"
-exit 0
+[ -e "$t/fail-gh" ] && { echo "gh: failed on purpose" >&2; exit 1; }
+echo "\$*" >> "$t/gh.log"  # the calls that went through
+tag=\$3
+case "\$1 \$2" in
+  "release view")
+    [ -d "$t/gh/\$tag" ] || { echo "release not found" >&2; exit 1; }
+    [ "\$4 \$5" = "-R jucor/jellyfin-plugin-waveform" ] || exit 98
+    ls "$t/gh/\$tag" ;;
+  "release create")
+    [ "\$5 \$6" = "-R jucor/jellyfin-plugin-waveform" ] || exit 98
+    [ "\$7" = --target ] || exit 98
+    git -C "$origin" rev-parse -q --verify "refs/tags/\$tag" >/dev/null || git -C "$origin" tag "\$tag" "\$8"
+    mkdir -p "$t/gh/\$tag"; cp "\$4" "$t/gh/\$tag/" ;;
+  "release upload")
+    [ -d "$t/gh/\$tag" ] || exit 1
+    cp "\$4" "$t/gh/\$tag/" ;;
+  *) echo "gh \$*" >> "$t/refused.txt"; exit 99 ;;
+esac
 EOF
 # curl: only the release asset, as uploaded.
 cat > "$t/bin/curl" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >> "$t/curl.log"
+[ -e "$t/fail-curl" ] && exit 22
 [ "\${!#}" = "$url" ] || { echo "curl \$*" >> "$t/refused.txt"; exit 99; }
-cat "$t/served"
+f="$t/gh/v$version/waveform_$version.zip"
+[ -f "\$f" ] || exit 22
+cat "\$f"; [ -e "$t/tamper" ] && echo tampered
+exit 0
 EOF
 chmod +x "$t/bin/"*
 
-fresh() {  # a fresh repository: meta.json of $version, no manifest.json unless asked
-  rm -rf "$repo/out" "$repo/dist" "$repo/manifest.json" "$t"/*.log "$t/dirty" "$t/unpushed" "$t/tamper" "$t/served"
-  echo one > "$t/dll"
-  cat > "$repo/meta.json" <<EOF2
+meta() {  # meta.json of a version
+  cat <<EOF
 {
   "category": "General",
   "changelog": "Test changelog: \"quoted\" and accented, é.",
@@ -73,84 +67,169 @@ fresh() {  # a fresh repository: meta.json of $version, no manifest.json unless 
   "owner": "jucor",
   "targetAbi": "12.3.0.0",
   "timestamp": "2026-12-06T23:05:00.0000000Z",
-  "version": "$version",
+  "version": "$1",
   "status": "Active",
   "autoUpdate": false,
   "imagePath": "",
   "assemblies": ["Jellyfin.Plugin.Waveform.dll"]
 }
-EOF2
+EOF
+}
+
+fresh() {  # a fresh origin and clone on main, in step, with meta.json of $version
+  rm -rf "$repo" "$origin" "$t/gh" "$t"/*.log "$t"/fail-* "$t/tamper" "$t/refused.txt"
+  git init -q --bare -b main "$origin"
+  cat > "$origin/hooks/pre-receive" <<EOF
+#!/usr/bin/env bash
+[ -e "$t/fail-push" ] && { echo "push refused on purpose" >&2; exit 1; }
+exit 0
+EOF
+  chmod +x "$origin/hooks/pre-receive"
+  git init -q -b main "$repo"
+  mkdir -p "$repo/tools"
+  cp "$here/tools/release.sh" "$repo/tools/"
+  cat > "$repo/tools/local.sh" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = build ] || exit 2
+echo build >> "$t/build.log"
+rm -rf "$repo/out" "$repo/dist"; mkdir -p "$repo/dist"
+printf 'the plugin, built at %s' "\$(git -C "$repo" rev-parse HEAD)" > "$repo/dist/Jellyfin.Plugin.Waveform.dll"
+cp "$repo/meta.json" "$repo/dist/"
+EOF
+  chmod +x "$repo/tools/local.sh"
+  printf 'out/\ndist/\n' > "$repo/.gitignore"
+  meta "$version" > "$repo/meta.json"
+  cat > "$repo/.git/hooks/pre-commit" <<EOF
+#!/usr/bin/env bash
+[ -e "$t/fail-commit" ] && { echo "commit refused on purpose" >&2; exit 1; }
+exit 0
+EOF
+  chmod +x "$repo/.git/hooks/pre-commit"
+  g add -A && g commit -q -m start && g remote add origin "$origin" && g push -q origin main 2>/dev/null
 }
 release() { PATH="$t/bin:$PATH" "$repo/tools/release.sh" "$@" > "$t/out" 2>&1; }
+builds() { [ -e "$t/build.log" ] && wc -l < "$t/build.log" || echo 0; }
+creates() { if [ -e "$t/gh.log" ]; then grep -c "^release create" "$t/gh.log" || true; else echo 0; fi; }
 zip_md5() { md5sum < "$repo/out/waveform_$version.zip" | cut -d' ' -f1; }
-listed() { jq -r --arg v "$1" '[.[0].versions[] | select(.version == $v)] | length' "$repo/manifest.json"; }
 zip_names() {
   uv run --no-project python -c 'import sys, zipfile; print(" ".join(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))' "$repo/out/waveform_$version.zip"
 }
+origin_lists() { git -C "$origin" show main:manifest.json 2>/dev/null | jq -r --arg v "$1" '[.[0].versions[] | select(.version == $v)] | length' 2>/dev/null || echo 0; }
+in_step() { [ "$(g rev-parse HEAD)" = "$(git -C "$origin" rev-parse main)" ]; }
+nothing_made() { ! [ -d "$t/gh" ] && ! git -C "$origin" rev-parse -q --verify "refs/tags/v$version" >/dev/null; }
 
+# --- a dry run
 fresh
+built_at=$(g rev-parse HEAD)
 release "$version" && rc=0 || rc=$?
 check "a dry run succeeds (rc $rc: $(tail -1 "$t/out"))" '[ "$rc" = 0 ]'
-check "builds with tools/local.sh" 'grep -q build "$t/build.log"'
 check "the zip holds the DLL and meta.json at its root, nothing else ($(zip_names 2>&1))" \
   '[ "$(zip_names)" = "Jellyfin.Plugin.Waveform.dll meta.json" ]'
-check "manifest.json: one package, Jellyfin's fields, from meta.json" \
+check "manifest.json: one package with Jellyfin's fields, from meta.json" \
   '[ "$(jq -c ".[0] | {guid, name, description, overview, owner, category}" "$repo/manifest.json")" = "$(jq -c "{guid, name, description, overview, owner, category}" "$repo/meta.json")" ] && [ "$(jq length "$repo/manifest.json")" = 1 ]'
-check "the version lists the zip's MD5, the asset URL, meta.json's changelog, targetAbi and timestamp" \
-  '[ "$(jq -c ".[0].versions[0]" "$repo/manifest.json")" = "$(jq -c --arg c "$(zip_md5)" --arg u "$url" "{version, changelog, targetAbi, sourceUrl: \$u, checksum: \$c, timestamp}" "$repo/meta.json")" ]'
 # Jellyfin 12.3 reads these names (JsonPropertyName in MediaBrowser.Model/Updates/PackageInfo.cs
 # and VersionInfo.cs at v12.3); imageUrl is optional and left out.
 check "manifest.json has exactly the keys Jellyfin 12.3 reads" \
   '[ "$(jq -c ".[0] | keys" "$repo/manifest.json")" = "[\"category\",\"description\",\"guid\",\"name\",\"overview\",\"owner\",\"versions\"]" ] && [ "$(jq -c ".[0].versions[0] | keys" "$repo/manifest.json")" = "[\"changelog\",\"checksum\",\"sourceUrl\",\"targetAbi\",\"timestamp\",\"version\"]" ]'
-check "prints the release command, tagged at HEAD, with notes from the changelog" \
-  'grep -qF "gh release create v$version $repo/out/waveform_$version.zip -R jucor/jellyfin-plugin-waveform --target $sha --title \"Waveform $version\" --notes-file $repo/out/release-notes-$version.md" "$t/out" && grep -qF "Test changelog: \"quoted\" and accented, é." "$repo/out/release-notes-$version.md"'
-check "prints the check of the served asset, then the manifest's commit and push" \
-  'grep -qF "curl -fsSL $url | md5sum" "$t/out" && grep -qF "git -C $repo commit -m \"List $version in the plugin repository\" -- manifest.json" "$t/out" && grep -qF "git -C $repo push origin main" "$t/out"'
-check "runs none of them" '! [ -e "$t/gh.log" ] && ! [ -e "$t/curl.log" ] && ! grep -qE "^(add|commit|push)" "$t/git.log"'
+check "the version lists the zip's MD5, the asset URL, meta.json's changelog, targetAbi and timestamp" \
+  '[ "$(jq -c ".[0].versions[0]" "$repo/manifest.json")" = "$(jq -c --arg c "$(zip_md5)" --arg u "$url" "{version, changelog, targetAbi, sourceUrl: \$u, checksum: \$c, timestamp}" "$repo/meta.json")" ]'
+check "prints the release at the built commit, with notes from the changelog" \
+  'grep -qF "gh release create v$version $repo/out/waveform_$version.zip -R jucor/jellyfin-plugin-waveform --target $built_at --title \"Waveform $version\" --notes-file $repo/out/release-notes-$version.md" "$t/out" && grep -qF "Test changelog: \"quoted\" and accented, é." "$repo/out/release-notes-$version.md"'
+check "prints the asset check, the manifest's commit and the push of that commit" \
+  'grep -qF "curl -fsSL $url | md5sum" "$t/out" && grep -qF "git -C $repo commit -m \"List $version in the plugin repository\" -- manifest.json" "$t/out" && grep -qF "git -C $repo push origin HEAD:refs/heads/main" "$t/out"'
+check "runs none of them" 'nothing_made && in_step && ! [ -e "$t/curl.log" ]'
 
 release "$version" && rc=0 || rc=$?
-check "again, with manifest.json as the one change: no second entry (rc $rc)" '[ "$rc" = 0 ] && [ "$(listed $version)" = 1 ]'
+check "again: the same manifest.json, still one entry (rc $rc)" '[ "$rc" = 0 ] && [ "$(jq "[.[0].versions[]] | length" "$repo/manifest.json")" = 1 ]'
 
-echo two > "$t/dll"
-cp "$repo/manifest.json" "$t/manifest.before" 2>/dev/null || : > "$t/manifest.before"
+# --- what it starts from
+fresh
+printf '%s\n' '[{"guid": "6460bde7-334e-47fa-b25d-f5c662e0333a", "name": "Waveform", "versions": [{"version": "0.0.0.9", "checksum": "abandoned"}]}]' > "$repo/manifest.json"
 release "$version" && rc=0 || rc=$?
-check "refuses a version listed with another checksum, leaving manifest.json (rc $rc)" \
-  '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && cmp -s "$repo/manifest.json" "$t/manifest.before"'
+check "starts from the committed manifest.json, not a leftover in the tree (rc $rc)" \
+  '[ "$rc" = 0 ] && [ "$(jq -r "[.[0].versions[].version] | join(\" \")" "$repo/manifest.json")" = "$version" ]'
 
 fresh
-echo '[{"guid": "6460bde7-334e-47fa-b25d-f5c662e0333a", "name": "Waveform", "versions": [{"version": "0.0.0.1", "checksum": "00"}]}]' > "$repo/manifest.json"
+printf '%s\n' '[{"guid": "6460bde7-334e-47fa-b25d-f5c662e0333a", "name": "Waveform", "versions": [{"version": "0.0.0.1", "checksum": "00"}]}]' > "$repo/manifest.json"
+g add manifest.json && g commit -q -m "list 0.0.0.1" && g push -q origin main 2>/dev/null
 release "$version" && rc=0 || rc=$?
-check "puts the new version first, keeping the older ones (rc $rc)" \
+check "puts the new version first, keeping the committed ones (rc $rc)" \
   '[ "$(jq -r "[.[0].versions[].version] | join(\" \")" "$repo/manifest.json")" = "$version 0.0.0.1" ]'
 
 fresh
-touch "$t/dirty"
+printf '%s\n' '[{"guid": "6460bde7-334e-47fa-b25d-f5c662e0333a", "name": "Waveform", "versions": [{"version": "1.2.3.4.5", "checksum": "00"}]}]' > "$repo/manifest.json"
+g add manifest.json && g commit -q -m "a bad version" && g push -q origin main 2>/dev/null
 release "$version" && rc=0 || rc=$?
-check "refuses uncommitted changes, before building (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && ! [ -e "$t/build.log" ]'
+check "refuses a listed version .NET's Version.Parse rejects, which would break the whole catalogue (rc $rc)" \
+  '[ "$rc" != 0 ] && grep -q "^REFUSED.*1.2.3.4.5" "$t/out"'
+
+# --- where it may run from
+fresh
+echo change >> "$repo/meta.json"
+release "$version" && rc=0 || rc=$?
+check "refuses uncommitted changes, before building (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && [ "$(builds)" = 0 ]'
 
 fresh
-touch "$t/unpushed"
-release "$version" && rc=0 || rc=$?
-check "refuses a HEAD not on origin/main, before building (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && ! [ -e "$t/build.log" ]'
+g checkout -q --detach
+release "$version" --publish && rc=0 || rc=$?
+check "refuses a detached HEAD, before building or releasing (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && [ "$(builds)" = 0 ] && nothing_made'
+
+fresh
+g checkout -q -b side
+release "$version" --publish && rc=0 || rc=$?
+check "refuses a branch other than main (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && [ "$(builds)" = 0 ] && nothing_made'
+
+fresh
+echo more > "$repo/more" && g add more && g commit -q -m more && g push -q origin main 2>/dev/null && g reset -q --hard HEAD~1
+release "$version" --publish && rc=0 || rc=$?
+check "refuses main behind origin/main (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && [ "$(builds)" = 0 ] && nothing_made'
+
+fresh
+echo more > "$repo/more" && g add more && g commit -q -m "not pushed"
+release "$version" --publish && rc=0 || rc=$?
+check "refuses main ahead of origin/main with work not pushed (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && [ "$(builds)" = 0 ] && nothing_made'
 
 fresh
 release 9.8.7.5 && rc=0 || rc=$?
 check "refuses a version that is not the build's (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && ! [ -e "$repo/manifest.json" ]'
 
 fresh
+git -C "$origin" tag "v$version" "$(g rev-parse HEAD)"
+echo more > "$repo/more" && g add more && g commit -q -m more && g push -q origin main 2>/dev/null
+release "$version" --publish && rc=0 || rc=$?
+check "refuses a tag v$version at another commit, before releasing (rc $rc)" '[ "$rc" != 0 ] && grep -q "^REFUSED.*tag" "$t/out" && [ "$(creates)" = 0 ]'
+
+# --- publishing
+fresh
+built_at=$(g rev-parse HEAD)
 release "$version" --publish && rc=0 || rc=$?
 check "--publish succeeds (rc $rc: $(tail -1 "$t/out"))" '[ "$rc" = 0 ]'
-check "--publish creates the release as printed" \
-  'grep -qF "release create v$version $repo/out/waveform_$version.zip -R jucor/jellyfin-plugin-waveform --target $sha --title Waveform $version --notes-file $repo/out/release-notes-$version.md" "$t/gh.log"'
-check "--publish checks the served asset, then commits and pushes manifest.json" \
-  'grep -qF "$url" "$t/curl.log" && grep -q "^commit -m List $version in the plugin repository -- manifest.json" "$t/git.log" && grep -q "^push origin main" "$t/git.log"'
+check "the release's tag names the built commit" '[ "$(git -C "$origin" rev-parse "v$version")" = "$built_at" ]'
+check "origin's main lists $version, and is the manifest's commit on top of the built one" \
+  '[ "$(origin_lists $version)" = 1 ] && in_step && [ "$(g rev-parse HEAD~1)" = "$built_at" ] && [ "$(g diff --name-only HEAD~1 HEAD)" = manifest.json ]'
+release "$version" --publish && rc=0 || rc=$?
+check "run again once published: checks the asset, builds and releases nothing more (rc $rc)" \
+  '[ "$rc" = 0 ] && [ "$(builds)" = 1 ] && [ "$(creates)" = 1 ] && in_step'
+
+for step in gh curl commit push; do
+  fresh
+  built_at=$(g rev-parse HEAD)
+  touch "$t/fail-$step"
+  release "$version" --publish && rc=0 || rc=$?
+  check "a failing $step stops --publish with an error, origin's main untouched (rc $rc)" \
+    '[ "$rc" != 0 ] && [ "$(origin_lists $version)" = 0 ] && [ "$(git -C "$origin" rev-parse main)" = "$built_at" ]'
+  rm "$t/fail-$step"
+  release "$version" --publish && rc=0 || rc=$?
+  check "  then a rerun finishes it: one release, tagged at the built commit, listed on origin (rc $rc: $(tail -1 "$t/out"))" \
+    '[ "$rc" = 0 ] && [ "$(creates)" = 1 ] && [ "$(git -C "$origin" rev-parse "v$version")" = "$built_at" ] && [ "$(origin_lists $version)" = 1 ] && in_step'
+done
 
 fresh
 touch "$t/tamper"
 release "$version" --publish && rc=0 || rc=$?
 check "--publish stops if the served asset differs, before committing anything (rc $rc)" \
-  '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && ! grep -qE "^(commit|push)" "$t/git.log"'
+  '[ "$rc" != 0 ] && grep -q "^REFUSED" "$t/out" && in_step && [ "$(origin_lists $version)" = 0 ]'
 
-check "git, gh and curl went to the stand-ins' allowed commands only" '! [ -e "$t/refused.txt" ]'
+check "gh and curl went to the stand-ins' allowed commands only" '! [ -e "$t/refused.txt" ]'
 echo
 [ "$fails" = 0 ] && echo "OK" || { echo "FAILED: $fails check(s)"; echo "--- last release output:"; cat "$t/out"; exit 1; }
