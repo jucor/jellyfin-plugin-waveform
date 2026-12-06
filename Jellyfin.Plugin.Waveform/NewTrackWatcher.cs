@@ -22,8 +22,9 @@ namespace Jellyfin.Plugin.Waveform;
 /// scan (LibraryManager.PerformLibraryValidation).
 /// </summary>
 /// <remarks>
-/// It only queues tasks. The waveforms are written by the waveform task, and the volume levels by
-/// Jellyfin's own task, into Jellyfin's database like any other track's.
+/// It only queues tasks, and cancels Audio Normalization when a music folder starts refreshing
+/// under it. The waveforms are written by the waveform task, and the volume levels by Jellyfin's
+/// own task, into Jellyfin's database like any other track's.
 /// </remarks>
 public sealed class NewTrackWatcher : IHostedService
 {
@@ -49,14 +50,17 @@ public sealed class NewTrackWatcher : IHostedService
     private readonly Lock _lock = new();
     private readonly Dictionary<Guid, int> _refreshing = new(); // folders being refreshed, and how many times over
     private ITimer? _timer;
-    private int _added; // tracks added since the last run was queued: 0 when nothing is pending
-    private bool _held; // the last wait ended during a scan or a refresh
+    private int _added; // tracks added since the last run was queued
+    private bool _normalizeAgain; // Audio Normalization was cancelled for a refresh: run it again
+    private bool _held; // a scan or a refresh held the run: it needs a whole quiet period without
+    private DateTimeOffset? _heldSince; // when the pending run was first held
+    private bool _reportedHeld;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="NewTrackWatcher"/> class.
     /// </summary>
     /// <param name="libraryManager">Reports added and updated items, and whether a scan runs.</param>
-    /// <param name="taskManager">Runs the scheduled tasks.</param>
+    /// <param name="taskManager">Runs, and cancels, the scheduled tasks.</param>
     /// <param name="providerManager">Reports when a folder's refresh starts and ends.</param>
     /// <param name="logger">Where each queued run, and any failure to queue it, is reported.</param>
     public NewTrackWatcher(ILibraryManager libraryManager, ITaskManager taskManager, IProviderManager providerManager, ILogger<NewTrackWatcher> logger)
@@ -70,10 +74,13 @@ public sealed class NewTrackWatcher : IHostedService
     /// <summary>Gets how long the library must be quiet before the tasks are queued.</summary>
     internal TimeSpan QuietPeriod { get; init; } = Tunables.NewTrackQuietPeriod;
 
+    /// <summary>Gets how long a run may be held before the log says what holds it.</summary>
+    internal TimeSpan HeldWarningAfter { get; init; } = Tunables.HeldRunWarning;
+
     /// <summary>Gets the clock that times the quiet period.</summary>
     internal TimeProvider Time { get; init; } = TimeProvider.System;
 
-    /// <summary>Gets the settings, read when the quiet period ends, so a change needs no restart.</summary>
+    /// <summary>Gets the settings, read each time they are used, so a change needs no restart.</summary>
     internal Func<PluginConfiguration> Settings { get; init; } = () => Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
     /// <inheritdoc />
@@ -88,6 +95,7 @@ public sealed class NewTrackWatcher : IHostedService
         _libraryManager.ItemUpdated += OnItemUpdated;
         _providerManager.RefreshStarted += OnRefreshStarted;
         _providerManager.RefreshCompleted += OnRefreshCompleted;
+        _taskManager.TaskExecuting += OnTaskExecuting;
         return Task.CompletedTask;
     }
 
@@ -98,6 +106,7 @@ public sealed class NewTrackWatcher : IHostedService
         _libraryManager.ItemUpdated -= OnItemUpdated;
         _providerManager.RefreshStarted -= OnRefreshStarted;
         _providerManager.RefreshCompleted -= OnRefreshCompleted;
+        _taskManager.TaskExecuting -= OnTaskExecuting;
         lock (_lock)
         {
             // A callback that has not reached its check yet finds no timer and does nothing; one
@@ -105,7 +114,10 @@ public sealed class NewTrackWatcher : IHostedService
             _timer?.Dispose();
             _timer = null;
             _added = 0;
+            _normalizeAgain = false;
             _held = false;
+            _heldSince = null;
+            _reportedHeld = false;
             _refreshing.Clear();
         }
 
@@ -144,7 +156,10 @@ public sealed class NewTrackWatcher : IHostedService
     {
         if (IsTrack(e.Item) || e.Item.GetBaseItemKind() == BaseItemKind.MusicAlbum)
         {
-            Restart();
+            lock (_lock)
+            {
+                _timer?.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
+            }
         }
     }
 
@@ -161,7 +176,30 @@ public sealed class NewTrackWatcher : IHostedService
         lock (_lock)
         {
             _refreshing[e.Argument.Id] = _refreshing.GetValueOrDefault(e.Argument.Id) + 1;
+            _held = true;
         }
+
+        StopAudioNormalization(e.Argument.Name);
+    }
+
+    // Audio Normalization started by its own schedule or by hand while a music folder refreshes
+    // (raised once the run is Running: ScheduledTaskWorker.ExecuteInternal).
+    private void OnTaskExecuting(object? sender, GenericEventArgs<IScheduledTaskWorker> e)
+    {
+        if (e.Argument.ScheduledTask.Key != AudioNormalizationKey)
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            if (_refreshing.Count == 0)
+            {
+                return;
+            }
+        }
+
+        StopAudioNormalization("a music folder");
     }
 
     private void OnRefreshCompleted(object? sender, GenericEventArgs<BaseItem> e)
@@ -173,7 +211,8 @@ public sealed class NewTrackWatcher : IHostedService
 
         lock (_lock)
         {
-            // A refresh that started before the plugin did ends here unseen: nothing to remove.
+            // Counted per folder, as Jellyfin may refresh the same one twice at once. A refresh
+            // that started before the plugin did ends here unseen: nothing to remove.
             if (_refreshing.TryGetValue(e.Argument.Id, out var count))
             {
                 if (count > 1)
@@ -186,81 +225,133 @@ public sealed class NewTrackWatcher : IHostedService
                 }
             }
 
-            if (_refreshing.Count == 0)
+            // The last refresh just ended: a whole quiet period from now. Not during a scan,
+            // though: its root ends before the post-scan tasks run (PerformLibraryValidation),
+            // and the scan's own end raises no event, so that wait starts once a check sees it
+            // over (OnQuiet).
+            if (_refreshing.Count == 0 && !_libraryManager.IsScanRunning)
             {
-                // The last refresh just ended: a full quiet period from now, unless a scan is
-                // still going when it ends.
                 _held = false;
             }
-        }
 
-        Restart();
-    }
-
-    private void Restart()
-    {
-        lock (_lock)
-        {
             _timer?.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
         }
     }
 
-    private void OnQuiet()
+    // Audio Normalization lists a library's tracks after its album pass
+    // (AudioNormalizationTask.ExecuteAsync), so a run during a refresh could read the tracks it
+    // creates before their tags, and save them back without. Cancelled, it saves nothing more: each
+    // save checks the token before writing (ItemPersistenceService.UpdateOrInsertItems), and ffmpeg's
+    // output is read with it. Only while the option is on, since the plugin then runs it again.
+    private void StopAudioNormalization(string folder)
     {
-        int added;
-        lock (_lock)
-        {
-            if (_timer is null || _added == 0)
-            {
-                return;
-            }
-
-            // A full scan creates every new track long before it reads their tags, and tracks
-            // whose file did not change send no update meanwhile, so the wait alone can end
-            // mid-scan or mid-refresh: wait again. A scan's end raises no event, so once one has
-            // held the run, it runs only after a whole quiet period seen with no scan.
-            if (_refreshing.Count > 0 || _libraryManager.IsScanRunning)
-            {
-                _held = true;
-                _timer.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
-                return;
-            }
-
-            if (_held)
-            {
-                _held = false;
-                _timer.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
-                return;
-            }
-
-            added = _added;
-            _added = 0;
-        }
-
-        // QueueScheduledTask starts a task at once if it is idle. If it is running, the request
-        // waits in a queue that Jellyfin empties each time any task ends, starting each task that
-        // is idle by then and dropping the others (TaskManager.QueueScheduledTask and
-        // ExecuteQueuedTasks). So a request made during a run of the same task gives one more run
-        // after it, unless another task ends first. The waveform task also looks at the library
-        // again before it ends, for tracks added meanwhile.
         try
         {
+            if (!Settings().QueueAudioNormalizationOnNewTracks
+                || AudioNormalization() is not { State: TaskState.Running } worker)
+            {
+                return;
+            }
+
+            _taskManager.Cancel(worker);
+            lock (_lock)
+            {
+                if (_timer is not null)
+                {
+                    _normalizeAgain = true;
+                    _timer.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
+                }
+            }
+
+            _logger.LogInformation(
+                "Cancelled {Task}: {Folder} is refreshing, and its new tracks may not have their tags yet. It runs again once the library is quiet",
+                worker.Name,
+                folder);
+        }
+#pragma warning disable CA1031 // An event handler must not throw into the refresh.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            // Includes a run that ended between the check and the cancel (ScheduledTaskWorker.Cancel).
+            _logger.LogWarning(ex, "Could not cancel Audio Normalization while {Folder} refreshes", folder);
+        }
+    }
+
+    private IScheduledTaskWorker? AudioNormalization() =>
+        _taskManager.ScheduledTasks.FirstOrDefault(w => w.ScheduledTask.Key == AudioNormalizationKey);
+
+    private void OnQuiet()
+    {
+        try
+        {
+            lock (_lock)
+            {
+                if (_timer is null || (_added == 0 && !_normalizeAgain))
+                {
+                    return;
+                }
+            }
+
             var settings = Settings();
-            if (settings.QueueWaveformsOnNewTracks)
+            var normalization = settings.QueueAudioNormalizationOnNewTracks ? AudioNormalization() : null;
+            int added;
+            bool normalizeAgain;
+            lock (_lock)
+            {
+                if (_timer is null || (_added == 0 && !_normalizeAgain))
+                {
+                    return;
+                }
+
+                // A full scan creates every new track long before it reads their tags, and tracks
+                // whose file did not change send no update meanwhile, so the wait alone can end
+                // mid-scan or mid-refresh: wait again, and once that is over, a whole quiet period.
+                var scanning = _libraryManager.IsScanRunning;
+                var busy = _refreshing.Count > 0 || scanning;
+                // Queued while it runs, Audio Normalization would be parked and started the
+                // moment that run ends, past every check here (TaskManager.ExecuteQueuedTasks).
+                var normalizing = normalization is not null && normalization.State != TaskState.Idle;
+                if (busy || normalizing)
+                {
+                    _held |= busy;
+                    Hold(scanning, normalizing);
+                    return;
+                }
+
+                if (_held)
+                {
+                    _held = false;
+                    _timer.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
+                    return;
+                }
+
+                added = _added;
+                normalizeAgain = _normalizeAgain;
+                _added = 0;
+                _normalizeAgain = false;
+                _heldSince = null;
+                _reportedHeld = false;
+            }
+
+            // QueueScheduledTask starts a task at once if it is idle. If it is running, the
+            // request waits in a queue that Jellyfin empties each time any task ends, starting
+            // each task that is idle by then and dropping the others (TaskManager.QueueScheduledTask
+            // and ExecuteQueuedTasks). The waveform task may be parked so: it writes only its own
+            // database, and looks at the library again before it ends.
+            if (added > 0 && settings.QueueWaveformsOnNewTracks)
             {
                 Queue(added, "Compute audio waveforms", () => _taskManager.QueueScheduledTask<WaveformTask>());
             }
 
-            if (settings.QueueAudioNormalizationOnNewTracks)
+            if ((added > 0 || normalizeAgain) && settings.QueueAudioNormalizationOnNewTracks)
             {
-                var worker = _taskManager.ScheduledTasks.FirstOrDefault(w => w.ScheduledTask.Key == AudioNormalizationKey);
-                if (worker is null)
+                if (normalization is null)
                 {
                     _logger.LogWarning("This server has no task {Key}: the new tracks' volume levels wait for its next run", AudioNormalizationKey);
                 }
                 else
                 {
-                    Queue(added, worker.Name, () => _taskManager.QueueScheduledTask(worker.ScheduledTask, new TaskOptions()));
+                    Queue(added, normalization.Name, () => _taskManager.QueueScheduledTask(normalization.ScheduledTask, new TaskOptions()));
                 }
             }
         }
@@ -268,8 +359,29 @@ public sealed class NewTrackWatcher : IHostedService
         catch (Exception e)
 #pragma warning restore CA1031
         {
-            _logger.LogError(e, "Could not queue the tasks for the {Count} music tracks added", added);
+            _logger.LogError(e, "Could not queue the tasks for new music tracks");
         }
+    }
+
+    // Called under the lock: waits another quiet period, and says once in the log what holds the
+    // run if it has waited long. No cap: running anyway is what the wait is there to prevent.
+    private void Hold(bool scanning, bool normalizing)
+    {
+        var now = Time.GetUtcNow();
+        _heldSince ??= now;
+        if (!_reportedHeld && now - _heldSince.Value >= HeldWarningAfter)
+        {
+            _reportedHeld = true;
+            _logger.LogWarning(
+                "New music tracks have waited {Minutes:F0} min for their tasks: {Refreshes} folder refresh(es) in flight ({Folders}), library scan running: {Scan}, Audio Normalization running: {Normalizing}",
+                (now - _heldSince.Value).TotalMinutes,
+                _refreshing.Count,
+                string.Join(", ", _refreshing.Keys),
+                scanning,
+                normalizing);
+        }
+
+        _timer?.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
     }
 
     private void Queue(int added, string task, Action queue)
@@ -277,7 +389,7 @@ public sealed class NewTrackWatcher : IHostedService
         try
         {
             queue();
-            _logger.LogInformation("{Count} music tracks added, then none for {Seconds} s: queued {Task}", added, QuietPeriod.TotalSeconds, task);
+            _logger.LogInformation("{Count} music tracks added, then the library quiet for {Seconds} s: queued {Task}", added, QuietPeriod.TotalSeconds, task);
         }
 #pragma warning disable CA1031 // As above; and one task failing must not stop the other.
         catch (Exception e)

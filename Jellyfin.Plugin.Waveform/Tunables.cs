@@ -40,4 +40,10 @@ public static class Tunables
     /// into several refreshes finish first, so an album gives one run rather than several.
     /// </summary>
     public static readonly TimeSpan NewTrackQuietPeriod = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// How long the tasks for new tracks may be held (by a scan, a folder refresh that has not
+    /// ended, or Audio Normalization still running) before the log says what holds them, once.
+    /// </summary>
+    public static readonly TimeSpan HeldRunWarning = TimeSpan.FromMinutes(30);
 }
