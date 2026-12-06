@@ -1,0 +1,74 @@
+# Working on this repository
+
+Rules for any agent or person editing it, each with the reason in one line. The README says what
+the plugin does; this file says how to change it.
+
+## Evidence
+
+- **Read Jellyfin at the tag the target server runs** (`git -C <jellyfin clone> show v12.3:<path>`)
+  and cite `file:line` for every claim about Jellyfin's behaviour. Why: its behaviour changes
+  between versions, and every past mistake here came from memory or from `master`.
+- **Never state how code behaves without reading it** (ours, Jellyfin's, a library's); if it
+  cannot be read, test it or say so. Why: a confident guess is how wrong comments got in.
+
+## Tests
+
+- **Test first.** Write the test, run it and show it failing on its own assertion (RED) against
+  code that exists but behaves the old way, then implement (GREEN). Why: a test that never failed
+  proves nothing, and a crash or a compile error is not a RED.
+- **Fixture values differ from every default and fallback** (a quiet period of 7 s, not 60).
+  Why: a test must not pass by coincidence.
+- **Build and test only through `tools/local.sh test|build|e2e`** (capped Docker under
+  `/tmp/wf-heavy.lock`) **or `tools/mac.sh`**; never a bare `dotnet` on the box, and one heavy
+  job at a time. Why: the Linux box is shared and runs hot.
+- The tools have their own tests, with stand-ins and no network: `tools/test_deploy.sh`,
+  `tools/test_release.sh`, `uv run --no-project python tools/test_live_check.py`. Why: a script
+  that touches the NAS or GitHub must be tested without them.
+
+## Code
+
+- **Smallest diff, in the repository's own style**: comments that say why, XML docs, braces,
+  names like the neighbouring files'. Why: every hunk must be readable and justifiable.
+- **Every tunable is a named constant in `Tunables.cs`**, documented in the README's table. Why:
+  one place to find and change them.
+- **No user-facing setting without a visible label and a one-line explanation on the settings
+  page**, nothing hover-only. Why: a user must see what each control does without hunting.
+- **The plugin never writes a loudness value or gain of its own**: levels live only in
+  Jellyfin's database, written by Jellyfin's Audio Normalization task, which the plugin may only
+  queue or cancel. Its loudness curve (`/Waveform/{itemId}/Loudness`) is seek-bar data, never
+  called a gain. Why: one source of truth for volume levels, Jellyfin's.
+
+## Versions
+
+- **Alpha: versions are 0.x, four parts** (`0.4.5.0`), set in the csproj and `meta.json`
+  together. The builds numbered 1.0.0.0 to 1.4.2.0 are the same line read with major 0
+  (1.3.0.0 is 0.3.0.0). Why: the plugin is not stable yet.
+- **Bump the version whenever the DLL changes**, settings page text included (it is embedded).
+  Why: Jellyfin tells versions apart by number only.
+
+## The live server (Julien's NAS)
+
+- **Deploy only with Julien's yes**, through `tools/deploy.sh`, which refuses while anyone plays
+  or a task runs; restarting over paused players needs his explicit go. Why: the server is in use.
+- **Run the live check (`tools/live_check.py plan`) before turning on anything that writes
+  Jellyfin's database**. Why: unit tests use mocks; only the live check shows what a real save does.
+- **Releases go through `tools/release.sh`**; its public steps (GitHub release, pushing
+  `manifest.json`) need Julien's yes. Why: what is published is installed by others.
+
+## Repository
+
+- **Never commit database copies, tokens or `.live/`**: the repository is public. The live check
+  keeps its copies in `/tmp/wf-live`. Why: `jellyfin.db` holds device tokens and API keys.
+- **Every change gets an adversarial review before it ships**, by a reviewer given the code, not
+  the author's conclusions. Why: every round so far found something the author had missed.
+- **Commits are atomic and logical**: a subject like the history's, a body that says why, and
+  the trailer the history carries (`Co-Authored-By: …`). Why: each commit must stand on its own.
+
+## Known Jellyfin 12.3 limits (documented, not worked around)
+
+- **Audio Normalization saves only when it measured more than one item in a library**
+  (`toSaveDbItems.Count > 1`, AudioNormalizationTask.cs:140, :160, :185, :202): a lone new track
+  is measured, then dropped.
+- **`ProviderManager.RefreshArtist` only revalidates the folders of albums already linked to the
+  artist** (ProviderManager.cs:1259-1280): an album re-added for an artist with no other album is
+  found by refreshing its parent folder, not the artist.
