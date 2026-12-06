@@ -7,7 +7,7 @@ the plugin does; this file says how to change it.
 
 - **Read Jellyfin at the tag the target server runs** (`git -C <jellyfin clone> show v12.3:<path>`)
   and cite `file:line` for every claim about Jellyfin's behaviour. Why: its behaviour changes
-  between versions, and every past mistake here came from memory or from `master`.
+  between versions, and mistakes here have come from memory or from `master`.
 - **Never state how code behaves without reading it** (ours, Jellyfin's, a library's); if it
   cannot be read, test it or say so. Why: a confident guess is how wrong comments got in.
 
