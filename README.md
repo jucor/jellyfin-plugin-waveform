@@ -171,12 +171,25 @@ books library is an `AudioBook` and does not count) and, once the library has be
   music (`IProviderManager.RefreshCompleted`), and it never ends while such a refresh is in
   flight or a full library scan runs (`ILibraryManager.IsScanRunning`): in a full scan, or a
   refresh of a whole folder of artists, tracks are created long before their tags are read, and
-  unchanged tracks send no update meanwhile. A scan's end raises no event, so after one the run
-  waits a whole minute seen with no scan. Both tasks wait the same way, which is simpler and
-  costs the waveforms at most a minute or two.
-- What this cannot prevent: an Audio Normalization run that is already going when another
-  folder's refresh starts can still read that folder's new tracks before their tags, and write
-  them back without. Jellyfin's own daily run has the same race with the realtime monitor.
+  unchanged tracks send no update meanwhile. A scan's end raises no event (and the root folder's
+  refresh ends before the post-scan tasks), so after a scan the run waits until a check sees it
+  over, then a whole minute more. With the volume option on, the run also waits while Audio
+  Normalization is still running: queued then, it would be parked and started the moment that
+  run ends, past every check (`TaskManager.ExecuteQueuedTasks`). Both tasks wait the same way,
+  which is simpler and costs the waveforms a minute or two.
+- With the volume option on, Audio Normalization is **cancelled** when a music folder starts
+  refreshing while it runs, or when it starts (on its own schedule, or by hand) while one is
+  refreshing, and queued again once the library is quiet: it lists each library's tracks after
+  its album pass, so it could read the refresh's new tracks before their tags. Cancelled, it
+  saves nothing more (in Jellyfin 12.3 each save checks the token before writing,
+  `ItemPersistenceService.UpdateOrInsertItems`, and ffmpeg's output is read with it); the levels
+  it measured since its last save are measured again by the next run. A save already past that
+  check when the cancel lands still completes, with items read before the refresh began.
+- Limits: with the volume option off, the plugin leaves Audio Normalization alone, so Jellyfin's
+  own daily run keeps its race with the realtime monitor. Only refreshes of folders that can
+  hold music count (not series, seasons, collections). A refresh that never reports its end
+  would hold the tasks for good: after 30 min (`HeldRunWarning`) the log says once what holds
+  them.
 - The options are read when the wait ends, so a change applies at once, with no restart.
 - The plugin only starts tasks. The volume levels are measured and stored by Jellyfin itself,
   in Jellyfin's database like any other track's (`LUFS`; clients see `NormalizationGain`); the
@@ -209,6 +222,7 @@ Every other value meant to be changed is a named constant in
 | `FfmpegTimeout` | 5 min | longest ffmpeg may take on one track |
 | `TaskInterval` | 24 h | default schedule of the task (the dashboard can change it) |
 | `NewTrackQuietPeriod` | 60 s | how long the library must be quiet before the tasks for new tracks start |
+| `HeldRunWarning` | 30 min | how long those tasks may be held before the log says what holds them |
 
 ## Build and test
 
@@ -236,7 +250,9 @@ failure, timeout, cancellation), the store (one database, rounding, staleness, t
 check, a damaged or deleted database), the task (order by recent plays then newest, tracks added
 during a run, a store that cannot write, a damaged database set aside), the post-scan hook, the
 new-track watcher (one run per burst after the quiet period, tag and album saves that extend
-it, no run during a scan or a folder refresh nor until a quiet period after, other items and
+it, no run during a scan (its root ending first included), an artist's or another folder's
+refresh, nor until a quiet period after, two refreshes of one folder, Audio Normalization still
+running, cancelled when a refresh overlaps it and run again, a long hold logged once, other items and
 audiobooks ignored, settings read when the run is due, each option on and off, Audio
 Normalization missing, failures logged and never thrown, nothing once stopped, nothing done but
 queueing tasks), the settings file (one from before 1.4, an option turned off), the settings
@@ -262,9 +278,9 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 ## Install by hand
 
 1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
-2. Create `<config>/plugins/Waveform_1.4.1.0/` on the server and copy
+2. Create `<config>/plugins/Waveform_1.4.2.0/` on the server and copy
    `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of any older
-   version (`Waveform_1.4.0.0/`), so the server does not load two.
+   version (`Waveform_1.4.1.0/`), so the server does not load two.
 3. Restart Jellyfin. The plugin shows as **Waveform** under Dashboard → Plugins, and the task
    under Scheduled Tasks → Library.
 
