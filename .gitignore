@@ -5,3 +5,4 @@ dist/
 .e2e/
 .claude/
 __pycache__/
+.live/
