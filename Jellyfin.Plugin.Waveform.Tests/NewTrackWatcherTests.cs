@@ -1,14 +1,17 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data.Events;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Moq;
 using Xunit;
@@ -23,24 +26,48 @@ public sealed class NewTrackWatcherTests
 
     private readonly Mock<ILibraryManager> _library = new();
     private readonly Mock<ITaskManager> _tasks = new();
+    private readonly Mock<IProviderManager> _providers = new();
     private readonly FakeTimeProvider _time = new();
+    private readonly ListLogger _log = new();
     private readonly PluginConfiguration _settings = new() { QueueWaveformsOnNewTracks = true, QueueAudioNormalizationOnNewTracks = false };
     private readonly Mock<IScheduledTaskWorker> _normalization = Worker("AudioNormalization");
     private readonly NewTrackWatcher _watcher;
+    private bool _scanning;
 
     public NewTrackWatcherTests()
     {
         _tasks.SetupGet(t => t.ScheduledTasks).Returns(new[] { Worker("RefreshLibrary").Object, _normalization.Object });
-        _watcher = Watcher(_library.Object, _tasks.Object);
+        _library.SetupGet(l => l.IsScanRunning).Returns(() => _scanning);
+        _watcher = Watcher(_library.Object, _tasks.Object, _providers.Object);
     }
 
-    private NewTrackWatcher Watcher(ILibraryManager library, ITaskManager tasks) =>
-        new(library, tasks, NullLogger<NewTrackWatcher>.Instance)
+    private NewTrackWatcher Watcher(ILibraryManager library, ITaskManager tasks, IProviderManager providers) =>
+        new(library, tasks, providers, _log)
         {
             QuietPeriod = Quiet,
             Time = _time,
             Settings = () => _settings,
         };
+
+    // Moves the clock a second at a time, so that a wait the watcher starts again from its own
+    // timer callback (a scan or refresh still going) is timed from when it fired, whatever time the
+    // fake clock reports to that callback during one long Advance.
+    private void Pass(TimeSpan span)
+    {
+        var step = TimeSpan.FromSeconds(1);
+        for (; span > step; span -= step)
+        {
+            _time.Advance(step);
+        }
+
+        _time.Advance(span);
+    }
+
+    private void RefreshStarts(BaseItem folder) =>
+        _providers.Raise(p => p.RefreshStarted += null, _providers.Object, new GenericEventArgs<BaseItem>(folder));
+
+    private void RefreshEnds(BaseItem folder) =>
+        _providers.Raise(p => p.RefreshCompleted += null, _providers.Object, new GenericEventArgs<BaseItem>(folder));
 
     private static Mock<IScheduledTaskWorker> Worker(string key)
     {
@@ -217,6 +244,9 @@ public sealed class NewTrackWatcherTests
         Assert.Null(Record.Exception(() => _time.Advance(Quiet)));
         WaveformsQueued(Times.Once());
         NormalizationQueued(Times.Once());
+        var error = Assert.Single(_log.Entries, e => e.Level == LogLevel.Error);
+        Assert.Equal("Could not queue Compute audio waveforms for the 1 music tracks added", error.Message);
+        Assert.Equal("queue refused", error.Exception?.Message);
     }
 
     [Fact]
@@ -229,14 +259,70 @@ public sealed class NewTrackWatcherTests
         _time.Advance(Quiet - Tick);
         Update(Track());
         _time.Advance(Quiet - Tick);
+        Update(new MusicAlbum { Id = Guid.NewGuid() }); // the album is saved after its tracks
+        _time.Advance(Quiet - Tick);
+        Update(new Movie { Id = Guid.NewGuid() }); // not music: no reason to wait
         WaveformsQueued(Times.Never());
         _time.Advance(Tick);
         WaveformsQueued(Times.Once());
     }
 
     [Fact]
+    public async Task NoRunWhileALibraryScanGoesOnNorUntilAQuietPeriodAfterIt()
+    {
+        // A full scan creates every new track long before it reads their tags, and tracks whose
+        // file did not change send no update meanwhile: the wait alone could end mid-scan.
+        await _watcher.StartAsync(CancellationToken.None);
+        Add(Track());
+        _scanning = true;
+        Pass(Quiet * 3.5);
+        WaveformsQueued(Times.Never());
+
+        _scanning = false;
+        Pass(Quiet - Tick);
+        WaveformsQueued(Times.Never());
+        Pass(Quiet + Tick);
+        WaveformsQueued(Times.Once());
+    }
+
+    [Fact]
+    public async Task NoRunWhileAFolderIsRefreshedNorUntilAQuietPeriodAfterIt()
+    {
+        // The realtime monitor's refresh of a folder: its tracks are created, then their tags read,
+        // all before the refresh ends.
+        var downloads = new Folder { Id = Guid.NewGuid() };
+        var album = new MusicAlbum { Id = Guid.NewGuid() };
+        await _watcher.StartAsync(CancellationToken.None);
+        RefreshStarts(downloads);
+        RefreshStarts(album);
+        Add(Track());
+        Pass(Quiet * 2.5);
+        RefreshEnds(album);
+        Pass(Quiet * 2);
+        WaveformsQueued(Times.Never());
+
+        RefreshEnds(downloads);
+        Pass(Quiet - Tick);
+        WaveformsQueued(Times.Never());
+        Pass(Tick);
+        WaveformsQueued(Times.Once());
+    }
+
+    [Fact]
+    public async Task RefreshesOfFoldersThatHoldNoMusicDoNotHoldTheRun()
+    {
+        await _watcher.StartAsync(CancellationToken.None);
+        RefreshStarts(new Season { Id = Guid.NewGuid() });
+        Add(Track());
+        _time.Advance(Quiet);
+        WaveformsQueued(Times.Once());
+    }
+
+    [Fact]
     public async Task AnUpdateWithNoTrackAddedStartsNothing()
     {
+        // An update restarts the wait whatever is pending; whether anything runs is decided when
+        // the wait ends, and nothing was added.
         await _watcher.StartAsync(CancellationToken.None);
         Update(Track());
         _time.Advance(Quiet * 2);
@@ -273,16 +359,25 @@ public sealed class NewTrackWatcherTests
         library.SetupAdd(l => l.ItemUpdated += It.IsAny<EventHandler<ItemChangeEventArgs>>());
         library.SetupRemove(l => l.ItemAdded -= It.IsAny<EventHandler<ItemChangeEventArgs>>());
         library.SetupRemove(l => l.ItemUpdated -= It.IsAny<EventHandler<ItemChangeEventArgs>>());
+        library.SetupGet(l => l.IsScanRunning).Returns(false);
+        var providers = new Mock<IProviderManager>(MockBehavior.Strict);
+        providers.SetupAdd(p => p.RefreshStarted += It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>());
+        providers.SetupAdd(p => p.RefreshCompleted += It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>());
+        providers.SetupRemove(p => p.RefreshStarted -= It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>());
+        providers.SetupRemove(p => p.RefreshCompleted -= It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>());
         var tasks = new Mock<ITaskManager>(MockBehavior.Strict);
         tasks.Setup(t => t.QueueScheduledTask<WaveformTask>());
         tasks.SetupGet(t => t.ScheduledTasks).Returns(new[] { _normalization.Object });
         tasks.Setup(t => t.QueueScheduledTask(_normalization.Object.ScheduledTask, It.IsAny<TaskOptions>()));
         _settings.QueueAudioNormalizationOnNewTracks = true;
-        var watcher = Watcher(library.Object, tasks.Object);
+        var watcher = Watcher(library.Object, tasks.Object, providers.Object);
+        var album = new MusicAlbum { Id = Guid.NewGuid() };
 
         await watcher.StartAsync(CancellationToken.None);
+        providers.Raise(p => p.RefreshStarted += null, providers.Object, new GenericEventArgs<BaseItem>(album));
         library.Raise(l => l.ItemAdded += null, library.Object, new ItemChangeEventArgs { Item = Track() });
         library.Raise(l => l.ItemUpdated += null, library.Object, new ItemChangeEventArgs { Item = Track() });
+        providers.Raise(p => p.RefreshCompleted += null, providers.Object, new GenericEventArgs<BaseItem>(album));
         _time.Advance(Quiet);
         await watcher.StopAsync(CancellationToken.None);
 
@@ -294,11 +389,17 @@ public sealed class NewTrackWatcherTests
         library.VerifyAdd(l => l.ItemUpdated += It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once());
         library.VerifyRemove(l => l.ItemAdded -= It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once());
         library.VerifyRemove(l => l.ItemUpdated -= It.IsAny<EventHandler<ItemChangeEventArgs>>(), Times.Once());
+        library.VerifyGet(l => l.IsScanRunning, Times.Once());
         library.VerifyNoOtherCalls();
+        providers.VerifyAdd(p => p.RefreshStarted += It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>(), Times.Once());
+        providers.VerifyAdd(p => p.RefreshCompleted += It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>(), Times.Once());
+        providers.VerifyRemove(p => p.RefreshStarted -= It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>(), Times.Once());
+        providers.VerifyRemove(p => p.RefreshCompleted -= It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>(), Times.Once());
+        providers.VerifyNoOtherCalls();
 
         // And it is given nothing it could write with: no store, no item repository.
         var needs = typeof(NewTrackWatcher).GetConstructors().Single().GetParameters().Select(p => p.ParameterType);
-        Assert.Equal(new[] { typeof(ILibraryManager), typeof(ITaskManager), typeof(ILogger<NewTrackWatcher>) }, needs);
+        Assert.Equal(new[] { typeof(ILibraryManager), typeof(ITaskManager), typeof(IProviderManager), typeof(ILogger<NewTrackWatcher>) }, needs);
     }
 
     [Fact]
@@ -307,5 +408,24 @@ public sealed class NewTrackWatcherTests
         var defaults = new PluginConfiguration();
         Assert.True(defaults.QueueWaveformsOnNewTracks);
         Assert.True(defaults.QueueAudioNormalizationOnNewTracks);
+    }
+
+    /// <summary>Keeps what is logged, to check it.</summary>
+    private sealed class ListLogger : ILogger<NewTrackWatcher>
+    {
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            lock (Entries)
+            {
+                Entries.Add((logLevel, formatter(state, exception), exception));
+            }
+        }
     }
 }
