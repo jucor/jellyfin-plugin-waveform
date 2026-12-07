@@ -18,9 +18,10 @@ the plugin does; this file says how to change it.
   proves nothing, and a crash or a compile error is not a RED.
 - **Fixture values differ from every default and fallback** (a quiet period of 7 s, not 60).
   Why: a test must not pass by coincidence.
-- **Build and test only through `tools/local.sh test|build|e2e`** (capped Docker under
-  `/tmp/wf-heavy.lock`) **or `tools/mac.sh`**; never a bare `dotnet` on the box, and one heavy
-  job at a time. Why: the Linux box is shared and runs hot.
+- **On Julien's machines, build and test only through `tools/local.sh test|build|e2e`** (capped
+  Docker under `/tmp/wf-heavy.lock`) **or `tools/mac.sh`** (his MacBook); never a bare `dotnet`
+  there, and one heavy job at a time. Why: the Linux box is shared and runs hot. Elsewhere,
+  CONTRIBUTING.md says how to test.
 - The tools have their own tests, with stand-ins and no network: `tools/test_deploy.sh`,
   `tools/test_release.sh`, `uv run --no-project python tools/test_live_check.py`. Why: a script
   that touches the NAS or GitHub must be tested without them.
@@ -43,8 +44,9 @@ the plugin does; this file says how to change it.
 - **Alpha: versions are 0.x, four parts** (`0.4.5.0`), set in the csproj and `meta.json`
   together. The builds numbered 1.0.0.0 to 1.4.2.0 are the same line read with major 0
   (1.3.0.0 is 0.3.0.0). Why: the plugin is not stable yet.
-- **Bump the version whenever the DLL changes**, settings page text included (it is embedded).
-  Why: Jellyfin tells versions apart by number only.
+- **Bump the version whenever the plugin's source or embedded files change** (the settings page
+  is embedded), not for a commit that leaves them alone, though the DLL then differs by the
+  commit it embeds. Why: Jellyfin tells versions apart by number only.
 
 ## The live server (Julien's NAS)
 
@@ -61,8 +63,9 @@ the plugin does; this file says how to change it.
   keeps its copies in `/tmp/wf-live`. Why: `jellyfin.db` holds device tokens and API keys.
 - **Every change gets an adversarial review before it ships**, by a reviewer given the code, not
   the author's conclusions. Why: every round so far found something the author had missed.
-- **Commits are atomic and logical**: a subject like the history's, a body that says why, and
-  the trailer the history carries (`Co-Authored-By: …`). Why: each commit must stand on its own.
+- **Commits are atomic and logical**: a subject like the history's and a body that says why. An
+  agent's commits end with its `Co-Authored-By:` trailer, as the history's do; people's need
+  none. Why: each commit must stand on its own, and say who wrote it.
 
 ## Known Jellyfin 12.3 limits (documented, not worked around)
 

@@ -19,8 +19,7 @@ LLM-developed projects to say.
 
 ## Install
 
-The plugin is **alpha** (versions 0.x) and needs **Jellyfin 12.3 or newer**: its `targetAbi` is
-12.3.0.0, and Jellyfin leaves out of its catalogue any version whose `targetAbi` is above its own.
+The plugin is **alpha** (versions 0.x), tested on **Jellyfin 12.3**.
 
 1. In the dashboard, open **Plugins**, then **Manage Repositories**, and add a **New
    Repository**: name it `Waveform`, with the **Repository URL**
@@ -334,7 +333,8 @@ end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
 
 ## Install by hand
 
-1. `tools/mac.sh build` (or `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`).
+1. `tools/local.sh build` on Linux with Docker (`tools/mac.sh build` on the author's Mac), or,
+   with a .NET 10 SDK of your own, `dotnet publish Jellyfin.Plugin.Waveform -c Release -o out`.
 2. Create `<config>/plugins/Waveform_0.4.5.0/` on the server and copy
    `Jellyfin.Plugin.Waveform.dll` and `meta.json` into it. Delete the folder of every other
    version, `Waveform_1.*` ones included (see [Versions](#versions)), so the server does not load

@@ -15,7 +15,16 @@ maintainers; they keep a review short.
 - **One bug per pull request**, with the smallest diff that fixes it, in the repository's own
   style, and no unrelated change. Every hunk outside the tests must be justifiable in one line.
 - **A regression test that fails on `main` for the reason the PR states**, and passes with the
-  fix. Run the whole suite (`tools/local.sh test`, or `tools/mac.sh test`): no new failure.
+  fix. Run the whole suite: no new failure. `tools/local.sh test` runs it on any Linux with
+  Docker and `flock`; anywhere else with Docker, from the repository's root:
+
+  ```bash
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -w /src \
+    mcr.microsoft.com/dotnet/sdk:10.0@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff \
+    dotnet test Jellyfin.Plugin.Waveform.Tests
+  ```
+
+  (`tools/mac.sh` needs the author's own machine.)
 
 ## The pull request's text
 
