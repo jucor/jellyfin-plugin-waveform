@@ -1,6 +1,6 @@
 {
   "category": "General",
-  "changelog": "Alpha. After a cancel, the log says Audio Normalization is queued again rather than \"0 music tracks added\". The live check in tools/ takes its database copy with SQLite's online backup on the NAS, reads the log file's quoted names, and compares the Data JSON key by key.",
+  "changelog": "Alpha, tested on Jellyfin 12.3. Serves the waveform (peaks) and the loudness over time of every music track, for apps that draw their seek bar as a waveform: GET /Waveform/{itemId}, /Waveform/{itemId}/Loudness and /Waveform/Info. New tracks get theirs a minute after they arrive, with no library scan. On its settings page, a second option also starts Jellyfin's own Audio Normalization for them, so their volume levels are stored in Jellyfin's database; it stops that task when a track it may write back is saved meanwhile, and runs it again later.",
   "description": "Alpha: computes the peaks and the loudness of every music track in a scheduled task, and serves them at GET /Waveform/{itemId} and GET /Waveform/{itemId}/Loudness so apps can draw a waveform seek bar. GET /Waveform/Info tells an app the plugin is there. The task runs after each library scan and, unless turned off on its settings page, a minute after new tracks arrive, when Jellyfin's own Audio Normalization is also started for them.",
   "guid": "6460bde7-334e-47fa-b25d-f5c662e0333a",
   "name": "Waveform",
