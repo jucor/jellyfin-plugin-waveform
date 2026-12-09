@@ -1,0 +1,130 @@
+# Unit tests and a build, the tools' tests, then the end-to-end test on every Jellyfin version
+# the build supports: in Docker on Linux, one job per version of e2e/versions.json at least
+# meta.json's targetAbi, and natively on Windows on the latest. tools/release.sh publishes only a
+# commit this workflow passed on. Standard runners only: free on a public repository.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Unit tests and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The image tools/local.sh pins, so that CI builds what a release builds.
+    container: mcr.microsoft.com/dotnet/sdk:10.0@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The build reads the commit from git, which refuses a checkout owned by another user.
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Unit tests
+        run: dotnet test Jellyfin.Plugin.Waveform.Tests --nologo -v q --logger 'console;verbosity=normal'
+      - name: Build
+        run: |
+          dotnet publish Jellyfin.Plugin.Waveform -c Release -o out --nologo -v q
+          mkdir -p dist
+          cp out/Jellyfin.Plugin.Waveform.dll meta.json dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  versions:
+    name: Versions to test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      docker: ${{ steps.matrix.outputs.docker }}
+      windows: ${{ steps.matrix.outputs.windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Test the versions tool
+        run: uv run --no-project python e2e/test_versions.py
+      - name: The versions the build supports
+        id: matrix
+        run: |
+          matrix=$(uv run --no-project python e2e/versions.py matrix)
+          echo "$matrix"
+          echo "docker=$(jq -c .docker <<<"$matrix")" >> "$GITHUB_OUTPUT"
+          echo "windows=$(jq -c .windows <<<"$matrix")" >> "$GITHUB_OUTPUT"
+
+  tools:
+    name: Tool tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: tools/release.sh
+        run: tools/test_release.sh
+      - name: tools/deploy.sh
+        run: tools/test_deploy.sh
+      - name: tools/live_check.py
+        run: uv run --no-project python tools/test_live_check.py
+
+  e2e:
+    name: e2e, Jellyfin ${{ matrix.jellyfin.jellyfin }} in Docker
+    needs: [build, versions]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        jellyfin: ${{ fromJSON(needs.versions.outputs.docker) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: End-to-end test, with the watcher
+        env:
+          IMAGE: ${{ matrix.jellyfin.image }}
+        run: uv run --no-project python e2e/run_e2e.py --watcher --image "$IMAGE"
+
+  e2e-windows:
+    name: e2e, Jellyfin ${{ matrix.jellyfin.jellyfin }} on Windows
+    needs: [build, versions]
+    if: needs.versions.outputs.windows != '[]'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        jellyfin: ${{ fromJSON(needs.versions.outputs.windows) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # The server zip of e2e/versions.json, checked against its sha256; it holds jellyfin/ with
+      # the server, its web client and jellyfin-ffmpeg.
+      - name: Download Jellyfin
+        run: uv run --no-project python e2e/versions.py fetch-windows "$RUNNER_TEMP/server"
+      - name: End-to-end test, native, with the watcher
+        run: |
+          server="$RUNNER_TEMP/server/jellyfin"
+          uv run --no-project python e2e/run_e2e.py --watcher --native "$RUNNER_TEMP/wf-e2e" \
+            --jellyfin "$server/jellyfin.exe" --ffmpeg "$server/ffmpeg.exe" --webdir "$server/jellyfin-web"
