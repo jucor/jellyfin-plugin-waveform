@@ -24,7 +24,9 @@ maintainers; they keep a review short.
     dotnet test Jellyfin.Plugin.Waveform.Tests
   ```
 
-  (`tools/mac.sh` needs the author's own machine.)
+  (`tools/mac.sh` needs the author's own machine.) CI runs the unit tests and the end-to-end
+  test on every supported Jellyfin version on your pull request; `e2e/run_e2e.py --watcher`
+  runs the latter yourself, in Docker.
 
 ## The pull request's text
 

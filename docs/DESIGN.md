@@ -253,12 +253,19 @@ tools/mac.sh e2e --extra-track /path/on/the/mac/track.mp3   # also time the task
 When the Mac is away, `tools/local.sh test|build|e2e` runs the same steps in Docker on the Linux
 box itself: 2 CPUs and 6 GB per container, no swap, one step at a time under
 `/tmp/wf-heavy.lock`.
+On GitHub, CI (`.github/workflows/ci.yml`, standard runners) runs on every push and pull
+request: the unit tests and the build in the same pinned SDK image, the tools' tests, then the
+end-to-end test with `--watcher` on every Jellyfin of `e2e/versions.json` at least the build's
+`targetAbi` (Docker images pinned by digest, one job each, in parallel), and natively on Windows
+on the latest, from the server zip that list pins by sha256. `e2e/versions.py` turns the list
+into those jobs; `e2e/test_versions.py` tests it.
 `tools/test_deploy.sh` tests `tools/deploy.sh` with stand-ins for ssh, curl and systemctl.
 `tools/release.sh VERSION` builds, zips the DLL and `meta.json` at the zip's root (Jellyfin
 unpacks it into `plugins/Waveform_VERSION`), lists the version first in `manifest.json` with the
 zip's MD5 (the checksum Jellyfin checks) and `meta.json`'s changelog, and prints the public steps:
 the GitHub release `vVERSION` with the zip, a check that the asset serves the same bytes, then
-the commit and push of `manifest.json`. With `--publish` it runs them. The DLL carries the commit
+the commit and push of `manifest.json`. With `--publish` it runs them, once CI has passed on
+the commit it builds. The DLL carries the commit
 it was built from (its informational version ends in `+<commit>`), so a release is built at the
 commit it is tagged at, and `manifest.json` is committed after it. `tools/test_release.sh` tests
 it with stand-ins for git, gh and curl.
@@ -298,7 +305,7 @@ page's markup, the clean-up, the endpoints' 404 cases and
 `/Waveform/Info`.
 
 `e2e/run_e2e.py` generates a small music library with known loud and quiet sections (an MP3,
-a FLAC whose name has spaces, both quotes and a colon, a mono FLAC, a stereo FLAC with a louder
+a FLAC whose name has spaces, both quotes and a colon (an apostrophe and a comma on Windows), a mono FLAC, a stereo FLAC with a louder
 right channel, a file that is not audio, a K-weighting test and a 5.1 file) and checks: that the
 scan building the library runs the task by itself; `/Waveform/Info` (both casings, for a user
 who sees no track, 401 without a token); one database and no file per track; sample
@@ -306,9 +313,15 @@ counts, levels, both casings; the loudness of every track against the image's ow
 `ebur128` (to 0.1 LU, real music too with `--extra-track`); 404 for an unknown id, an album and
 a user without access to the library, 401 without a token; re-analysis after a file changes;
 deletion of the waveform when a track is removed; and a track added to the library analysed
-after the scan with no run by hand. It does not yet check the new-track watcher (tracks added
-with no full scan, Audio Normalization's levels in Jellyfin's database) nor the settings page in
-a browser.
+after the scan with no run by hand; that the plugin is loaded (listed Active, and
+`/Waveform/Info` answering: the listing alone can say Active for a plugin that did not load);
+and its settings page served, with a setting saved and read back through the API. `--watcher`
+adds an album under a new artist the way the realtime monitor reports it (a refresh of the
+library's folder, no scan) and checks its waveforms, both tasks queued, Audio Normalization's
+levels stored in Jellyfin's database and the tracks' tags kept. `--image` picks the Jellyfin
+image; `--native ROOT --jellyfin EXE --ffmpeg EXE --webdir DIR` runs a Jellyfin installed on the
+machine instead, with its folders under ROOT (how CI runs it on Windows). The settings page is
+not checked in a browser.
 
 Targets Jellyfin **12.3** (`Jellyfin.Controller` 12.3.0, `targetAbi` 12.3.0.0, .NET 10). The
 end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.

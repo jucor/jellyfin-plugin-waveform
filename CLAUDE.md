@@ -23,8 +23,13 @@ Rules for any agent or person editing it, each with the reason in one line. The 
   there, and one heavy job at a time. Why: the Linux box is shared and runs hot. Elsewhere,
   CONTRIBUTING.md says how to test.
 - The tools have their own tests, with stand-ins and no network: `tools/test_deploy.sh`,
-  `tools/test_release.sh`, `uv run --no-project python tools/test_live_check.py`. Why: a script
-  that touches the NAS or GitHub must be tested without them.
+  `tools/test_release.sh`, `uv run --no-project python tools/test_live_check.py` and
+  `e2e/test_versions.py`. Why: a script that touches the NAS or GitHub must be tested without them.
+- **CI (`.github/workflows/ci.yml`) runs all of it on every push**: unit tests and the build in
+  the pinned SDK image, the tools' tests, and `e2e/run_e2e.py --watcher` on every Jellyfin of
+  `e2e/versions.json` the build's targetAbi allows, in Docker, and natively on Windows on the
+  latest. Change that list there, nowhere else. Why: one list, and `tools/release.sh` publishes
+  only a commit CI passed on.
 
 ## Code
 
