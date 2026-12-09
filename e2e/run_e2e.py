@@ -42,6 +42,7 @@ E2E_CPUS sets the CPUs given to each container (default 4); each has 3 GB of mem
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -423,7 +424,8 @@ def stored_ids() -> set[str]:
         db = os.path.join(tmp, "waveforms.db")
         if not os.path.exists(db):
             return set()
-        with sqlite3.connect(db) as con:
+        # Closed before the folder goes: Windows cannot delete an open file.
+        with contextlib.closing(sqlite3.connect(db)) as con:
             return {row[0] for row in con.execute("SELECT ItemId FROM Waveforms")}
 
 

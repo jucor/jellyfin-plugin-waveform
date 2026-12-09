@@ -60,6 +60,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Test the versions tool
         run: uv run --no-project python e2e/test_versions.py
+      - name: Test the end-to-end harness's helpers
+        run: uv run --no-project python e2e/test_run_e2e.py
       - name: The versions the build supports
         id: matrix
         run: |
