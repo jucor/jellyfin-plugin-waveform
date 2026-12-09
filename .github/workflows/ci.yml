@@ -1,6 +1,6 @@
-# Unit tests and a build, the tools' tests, then the end-to-end test on every Jellyfin version
-# the build supports: in Docker on Linux, one job per version of e2e/versions.json at least
-# meta.json's targetAbi, and natively on Windows on the latest. tools/release.sh publishes only a
+# Unit tests and a build, the tools' tests, then refcheck and the end-to-end test on every Jellyfin
+# version the build supports: in Docker on Linux, one job per version of e2e/versions.json at
+# least meta.json's targetAbi, and natively on Windows on the latest. tools/release.sh publishes only a
 # commit this workflow passed on. Standard runners only: free on a public repository.
 name: CI
 
@@ -33,6 +33,8 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Unit tests
         run: dotnet test Jellyfin.Plugin.Waveform.Tests --nologo -v q --logger 'console;verbosity=normal'
+      - name: refcheck's own test
+        run: tools/test_refcheck.sh
       - name: Build
         run: |
           dotnet publish Jellyfin.Plugin.Waveform -c Release -o out --nologo -v q
@@ -94,6 +96,12 @@ jobs:
           name: dist
           path: dist
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # Every reference and method body of the DLL against this server's own assemblies.
+      - name: refcheck
+        env:
+          IMAGE: ${{ matrix.jellyfin.image }}
+          NUGET_DIR: ${{ runner.temp }}/nuget
+        run: tools/refcheck.sh "$IMAGE"
       - name: End-to-end test, with the watcher
         env:
           IMAGE: ${{ matrix.jellyfin.image }}

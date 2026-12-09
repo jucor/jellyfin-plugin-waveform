@@ -4,6 +4,8 @@
 #   tools/local.sh test [filter]   unit tests in the .NET 10 SDK container
 #   tools/local.sh build           Release build -> dist/
 #   tools/local.sh e2e [args]      end-to-end test against a scratch Jellyfin container
+#   tools/local.sh refcheck IMAGE...   dist/ against each image's own assemblies (tools/refcheck.sh)
+#   tools/local.sh test-refcheck   tools/refcheck's own test
 # The optiplex runs hot and is shared with other agents: every container gets 2 CPUs and at most
 # 6 GB of memory (3 GB in the e2e), no swap, and each whole step holds /tmp/wf-heavy.lock, so it
 # waits for any other heavy job that takes the same lock. Containers run as you, so bin/ obj/
@@ -38,6 +40,12 @@ case "$step" in
     sdk_run dotnet publish Jellyfin.Plugin.Waveform -c Release -o out --nologo -v q
     mkdir -p "$here/dist"
     cp "$here/out/Jellyfin.Plugin.Waveform.dll" "$here/meta.json" "$here/dist/"
+    ;;
+  refcheck)
+    NUGET_DIR=$nuget "$here/tools/refcheck.sh" "$@"
+    ;;
+  test-refcheck)
+    sdk_run tools/test_refcheck.sh
     ;;
   e2e)
     cd "$here"
