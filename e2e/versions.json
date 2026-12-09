@@ -1,0 +1,14 @@
+{
+  "about": "The Jellyfin versions the end-to-end test runs against: Docker images pinned by digest, and for one of them (the latest), the Windows server zip with its sha256. e2e/versions.py keeps those at least meta.json's targetAbi. Read it before changing it.",
+  "versions": [
+    {"jellyfin": "10.11.0", "image": "jellyfin/jellyfin:10.11.0@sha256:59417f441213e236a9f907d4e71a13472042409d85f9e9310dbdd87ee33d7bd4"},
+    {"jellyfin": "10.11.11", "image": "jellyfin/jellyfin:10.11.11@sha256:aefb67e6a7ff1debdd154a78a7bbb780fd0c873d8639210a7f6a2016ad2b35db"},
+    {"jellyfin": "12.0", "image": "jellyfin/jellyfin:12.0@sha256:baba630419915985442f315f08b0cf46d9f4c8a0cc4bd38e94a6d35751dd5ef5"},
+    {"jellyfin": "12.1", "image": "jellyfin/jellyfin:12.1@sha256:78d3ea1207d1322471fcac39a614f004f2ccf7e878f95ab2977d752f07e4dd7e"},
+    {"jellyfin": "12.2", "image": "jellyfin/jellyfin:12.2@sha256:357724bf0ae27a672c7cbaa899db2d9abeb13dbd8657ccce750258a4c059d037"},
+    {"jellyfin": "12.3", "image": "jellyfin/jellyfin:12.3@sha256:2038fe038ab3876a80f6e7b7e0aef6607b032c7dc0c9b3ad3296d0b2eba3bbb5"},
+    {"jellyfin": "12.4", "image": "jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771",
+     "windows": {"url": "https://repo.jellyfin.org/files/server/windows/stable/v12.4/amd64/jellyfin_12.4-amd64.zip",
+                 "sha256": "d62b5b30390213680fd1fae5484082ae27b2a778cfd40a473ad7b1e4147d75a6"}}
+  ]
+}
