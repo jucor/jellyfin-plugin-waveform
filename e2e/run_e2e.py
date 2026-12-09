@@ -505,9 +505,10 @@ def watcher_check(token: str) -> None:
           {n: {k: i.get(k) for k in ("Name", "Album", "AlbumArtist", "Genres", "NormalizationGain")} for n, i in gains.items()})
     check(last_end(norm) != norm_before and all(i.get("NormalizationGain") is not None for i in gains.values()) and len(gains) == 2,
           "watcher: Audio Normalization ran and stored the new tracks' levels")
+    # Only once it has stored their levels: with no run, tags are kept for nothing.
     check(all(i.get("Name") == WATCH_TRACKS[n][0] and i.get("Album") == "Watcher Album Tag" and i.get("Genres") == ["Watchgenre"]
-              for n, i in gains.items()) and len(gains) == 2,
-          "watcher: the new tracks keep their tags (title, album, genre) after Audio Normalization")
+              and i.get("NormalizationGain") is not None for n, i in gains.items()) and len(gains) == 2,
+          "watcher: the new tracks keep their tags (title, album, genre) after Audio Normalization stored their levels")
 
 
 def configure(args: argparse.Namespace) -> None:
