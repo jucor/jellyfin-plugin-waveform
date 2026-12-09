@@ -8,7 +8,8 @@
 # v12.3), and lists VERSION first in the committed manifest.json (a leftover in the working tree
 # is ignored), with the zip's MD5, the checksum Jellyfin checks, and meta.json's changelog,
 # targetAbi and timestamp.
-# --publish: the GitHub release vVERSION, tagged at the built commit, with the zip; a check that
+# --publish, only once CI (.github/workflows/ci.yml) has passed on the built commit: the GitHub
+# release vVERSION, tagged at the built commit, with the zip; a check that
 # the asset URL serves the same bytes; the commit of manifest.json, pushed as that exact commit to
 # origin's main, which Jellyfin reads at
 # https://raw.githubusercontent.com/jucor/jellyfin-plugin-waveform/main/manifest.json.
@@ -48,6 +49,10 @@ bad_versions() {
 listed_at() {  # the checksum VERSION has in manifest.json at a commit, or nothing
   { git show "$1:manifest.json" 2>/dev/null || echo '[]'; } \
     | jq -r --arg v "$version" '[.[0].versions[]? | select(.version == $v) | .checksum] | first // empty'
+}
+ci_run() {  # the latest CI run on a commit, as "status conclusion"; nothing if none
+  command gh run list -R "$repo" --commit "$1" --workflow ci.yml --json status,conclusion --limit 1 \
+    | jq -r '.[0] // empty | "\(.status) \(.conclusion)"'
 }
 tag_commit() {  # the commit tag vVERSION names on origin, or nothing
   git ls-remote origin "refs/tags/v$version" "refs/tags/v$version^{}" | sort -k2 | tail -1 | cut -f1
@@ -112,7 +117,8 @@ PY
   [ -z "$(bad_versions < "$here/manifest.json")" ] || refuse "the new manifest.json lists a version .NET cannot parse"
   echo "listed $version in manifest.json, checksum $checksum"
   echo
-  echo "The public steps (Julien's yes first):"
+  echo "The public steps (Julien's yes first), once CI has passed on $built:"
+  echo "  gh run list -R $repo --commit $built --workflow ci.yml --json status,conclusion --limit 1   # completed, success"
   echo "  gh release create v$version $zip -R $repo --target $built --title \"Waveform $version\" --notes-file $notes"
   echo "  curl -fsSL $url | md5sum   # must print $checksum"
   echo "  git -C $here add manifest.json"
@@ -127,6 +133,9 @@ else
   echo "  curl -fsSL $url | md5sum   # must print $checksum"
 fi
 $publish || exit 0
+
+ci=$(ci_run "$built") || refuse "could not ask GitHub for CI's runs on $built"
+[ "$ci" = "completed success" ] || refuse "CI has not passed on the built commit $built (latest run: ${ci:-none})"
 
 if [ "$state" = new ]; then
   # A release left by an interrupted run is checked, not made again (gh would ignore --target for

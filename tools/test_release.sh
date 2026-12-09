@@ -20,13 +20,20 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 mkdir -p "$t/bin"
 # gh: release view/create/upload on releases kept in $t/gh/<tag>/. create makes the tag in the
-# bare origin at --target only if the tag is not there yet, as the real gh does.
+# bare origin at --target only if the tag is not there yet, as the real gh does. run list gives
+# the latest CI run on a commit: a success, unless $t/ci-none, $t/ci-failure or $t/ci-running.
 cat > "$t/bin/gh" <<EOF
 #!/usr/bin/env bash
 [ -e "$t/fail-gh" ] && { echo "gh: failed on purpose" >&2; exit 1; }
 echo "\$*" >> "$t/gh.log"  # the calls that went through
 tag=\$3
 case "\$1 \$2" in
+  "run list")
+    [ "\$3 \$4 \$5" = "-R jucor/jellyfin-plugin-waveform --commit" ] && [ "\$7 \$8" = "--workflow ci.yml" ] || exit 98
+    if [ -e "$t/ci-none" ]; then echo '[]'
+    elif [ -e "$t/ci-failure" ]; then echo '[{"status": "completed", "conclusion": "failure"}]'
+    elif [ -e "$t/ci-running" ]; then echo '[{"status": "in_progress", "conclusion": ""}]'
+    else echo '[{"status": "completed", "conclusion": "success"}]'; fi ;;
   "release view")
     [ -d "$t/gh/\$tag" ] || { echo "release not found" >&2; exit 1; }
     [ "\$4 \$5" = "-R jucor/jellyfin-plugin-waveform" ] || exit 98
@@ -77,7 +84,7 @@ EOF
 }
 
 fresh() {  # a fresh origin and clone on main, in step, with meta.json of $version
-  rm -rf "$repo" "$origin" "$t/gh" "$t"/*.log "$t"/fail-* "$t/tamper" "$t/refused.txt"
+  rm -rf "$repo" "$origin" "$t/gh" "$t"/*.log "$t"/fail-* "$t"/ci-* "$t/tamper" "$t/refused.txt"
   git init -q --bare -b main "$origin"
   cat > "$origin/hooks/pre-receive" <<EOF
 #!/usr/bin/env bash
@@ -137,7 +144,9 @@ check "prints the release at the built commit, with notes from the changelog" \
   'grep -qF "gh release create v$version $repo/out/waveform_$version.zip -R jucor/jellyfin-plugin-waveform --target $built_at --title \"Waveform $version\" --notes-file $repo/out/release-notes-$version.md" "$t/out" && grep -qF "Test changelog: \"quoted\" and accented, é." "$repo/out/release-notes-$version.md"'
 check "prints the asset check, the manifest's commit and the push of that commit" \
   'grep -qF "curl -fsSL $url | md5sum" "$t/out" && grep -qF "git -C $repo commit -m \"List $version in the plugin repository\" -- manifest.json" "$t/out" && grep -qF "git -C $repo push origin HEAD:refs/heads/main" "$t/out"'
-check "runs none of them" 'nothing_made && in_step && ! [ -e "$t/curl.log" ]'
+check "prints the check that CI passed on the built commit" \
+  'grep -qF "gh run list -R jucor/jellyfin-plugin-waveform --commit $built_at --workflow ci.yml --json status,conclusion --limit 1" "$t/out"'
+check "runs none of them" 'nothing_made && in_step && ! [ -e "$t/curl.log" ] && ! [ -e "$t/gh.log" ]'
 
 release "$version" && rc=0 || rc=$?
 check "again: the same manifest.json, still one entry (rc $rc)" '[ "$rc" = 0 ] && [ "$(jq "[.[0].versions[]] | length" "$repo/manifest.json")" = 1 ]'
@@ -205,6 +214,7 @@ built_at=$(g rev-parse HEAD)
 release "$version" --publish && rc=0 || rc=$?
 check "--publish succeeds (rc $rc: $(tail -1 "$t/out"))" '[ "$rc" = 0 ]'
 check "the release's tag names the built commit" '[ "$(git -C "$origin" rev-parse "v$version")" = "$built_at" ]'
+check "--publish asked CI about the built commit" 'grep -q "^run list -R jucor/jellyfin-plugin-waveform --commit $built_at --workflow ci.yml" "$t/gh.log"'
 check "origin's main lists $version, and is the manifest's commit on top of the built one" \
   '[ "$(origin_lists $version)" = 1 ] && in_step && [ "$(g rev-parse HEAD~1)" = "$built_at" ] && [ "$(g diff --name-only HEAD~1 HEAD)" = manifest.json ]'
 release "$version" --publish && rc=0 || rc=$?
@@ -222,6 +232,14 @@ for step in gh curl commit push; do
   release "$version" --publish && rc=0 || rc=$?
   check "  then a rerun finishes it: one release, tagged at the built commit, listed on origin (rc $rc: $(tail -1 "$t/out"))" \
     '[ "$rc" = 0 ] && [ "$(creates)" = 1 ] && [ "$(git -C "$origin" rev-parse "v$version")" = "$built_at" ] && [ "$(origin_lists $version)" = 1 ] && in_step'
+done
+
+for ci in none failure running; do
+  fresh
+  touch "$t/ci-$ci"
+  release "$version" --publish && rc=0 || rc=$?
+  check "--publish refuses when CI on the built commit is $ci, before releasing (rc $rc)" \
+    '[ "$rc" != 0 ] && grep -q "^REFUSED.*CI" "$t/out" && [ "$(creates)" = 0 ] && nothing_made && in_step'
 done
 
 fresh
