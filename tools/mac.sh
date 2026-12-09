@@ -21,7 +21,7 @@ pre='export PATH=$HOME/.orbstack/bin:/opt/homebrew/bin:$PATH;'
 # docker image inspect --format '{{index .RepoDigests 0}}' mcr.microsoft.com/dotnet/sdk:10.0
 # prints in tools/local.sh and tools/mac.sh, in a commit of its own.
 sdk='mcr.microsoft.com/dotnet/sdk:10.0@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff'
-run_sdk="docker run --rm --cpus 4 -v wf-nuget:/root/.nuget/packages -v \$HOME/$remote:/src -w /src $sdk"
+run_sdk="docker run --rm --cpus 4 -e DOTNET_ROLL_FORWARD=Major -v wf-nuget:/root/.nuget/packages -v \$HOME/$remote:/src -w /src $sdk"
 
 case "$step" in
   test)

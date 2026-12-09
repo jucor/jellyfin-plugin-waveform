@@ -44,6 +44,23 @@ Rules for any agent or person editing it, each with the reason in one line. The 
   queue or cancel. Its loudness curve (`/Waveform/{itemId}/Loudness`) is seek-bar data, never
   called a gain. Why: one source of truth for volume levels, Jellyfin's.
 
+## One DLL for every supported Jellyfin
+
+- **Build against the lowest supported server**: .NET 9, `Jellyfin.Controller` 10.11.0,
+  `targetAbi` 10.11.0.0. Why: a server fails to load a plugin that references newer assemblies
+  than its own (PluginManager.LoadAssemblies, GetTypes), and its catalogue leaves out a version
+  whose targetAbi is above its own; 12.x loads a .NET 9 DLL.
+- **No API newer than 10.11.0's without a shim in `JellyfinCompat.cs`**, reached by reflection
+  (as `GetUsers()`, which 10.11.9 made of the `Users` property). Why: a call compiled against one
+  side of a change is missing on the other.
+- **Sqlite and every other assembly the server supplies, no newer than the lowest server's**
+  (`Microsoft.Data.Sqlite.Core` 9.0.10, as Jellyfin 10.11.0 ships it, `ExcludeAssets="runtime"`;
+  `.Core` because the full package's native SQLite fails NuGet's audit, GHSA-2m69-gcr7-jv3q, and
+  the plugin never ships it). Why: the server's own copy is the one that loads.
+- **refcheck and the e2e matrix on every release** (`tools/refcheck.sh`, `e2e/run_e2e.py
+  --watcher`; CI runs both on every version of `e2e/versions.json`). Why: they catch a missing
+  member before a user does.
+
 ## Versions
 
 - **Alpha: versions are 0.x, four parts** (`0.4.5.0`), set in the csproj and `meta.json`

@@ -28,6 +28,7 @@ mkdir -p "$nuget"
 sdk_run() {
   docker run --rm --cpus 2 --memory 6g --memory-swap 6g --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e DOTNET_CLI_HOME=/tmp -e NUGET_PACKAGES=/nuget -e DOTNET_NOLOGO=1 -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    -e DOTNET_ROLL_FORWARD=Major \
     -v "$nuget:/nuget" -v "$here:/src" -w /src "$sdk" "$@"
 }
 

@@ -19,7 +19,7 @@ maintainers; they keep a review short.
   Docker and `flock`; anywhere else with Docker, from the repository's root:
 
   ```bash
-  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -w /src \
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e DOTNET_ROLL_FORWARD=Major -v "$PWD:/src" -w /src \
     mcr.microsoft.com/dotnet/sdk:10.0@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff \
     dotnet test Jellyfin.Plugin.Waveform.Tests
   ```

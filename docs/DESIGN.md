@@ -323,8 +323,15 @@ image; `--native ROOT --jellyfin EXE --ffmpeg EXE --webdir DIR` runs a Jellyfin 
 machine instead, with its folders under ROOT (how CI runs it on Windows). The settings page is
 not checked in a browser.
 
-Targets Jellyfin **12.3** (`Jellyfin.Controller` 12.3.0, `targetAbi` 12.3.0.0, .NET 10). The
-end-to-end test uses the image `jellyfin/jellyfin:12.3.20261023-013714`.
+Targets Jellyfin **10.11.0 and later with one DLL**: .NET 9, `Jellyfin.Controller` 10.11.0,
+`targetAbi` 10.11.0.0, `Microsoft.Data.Sqlite.Core` 9.0.10 (as 10.11.0 ships it), with
+`JellyfinCompat.cs` bridging what changed since (`IUserManager.GetUsers()`, a property before
+10.11.9). The unit tests run twice, against 12.3's assemblies (.NET 10) and 10.11.11's (.NET 9,
+rolled forward onto .NET 10, the only runtime in the SDK image: the code is checked against
+10.11's API, while the 10.11 end-to-end runs use .NET 9 itself). `tools/refcheck.sh IMAGE...`
+resolves every reference and method body of the DLL against each image's own assemblies;
+`tools/test_refcheck.sh` tests it. The end-to-end test's default image is
+`jellyfin/jellyfin:12.3.20261023-013714`, the author's server's.
 
 ## Install by hand
 

@@ -1,19 +1,25 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <!-- One DLL for Jellyfin 10.11.0 and later: 10.11 runs on .NET 9, 12.x on .NET 10 loads it too. -->
+    <TargetFramework>net9.0</TargetFramework>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- Gives the assembly, file and informational versions (the last with +<commit>); as meta.json's. -->
-    <Version>0.4.5.0</Version>
+    <Version>0.5.0.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- Supplied by the Jellyfin server at runtime: never copied next to the plugin. -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <PackageReference Include="Jellyfin.Controller" Version="12.3.0" ExcludeAssets="runtime" />
-    <!-- Jellyfin 12.3 ships this version with its native SQLite (Directory.Packages.props at v12.3). -->
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" ExcludeAssets="runtime" />
+    <!-- The lowest supported server's: a reference to a newer MediaBrowser.Controller than the
+         server's fails to load (PluginManager.LoadAssemblies, GetTypes). JellyfinCompat bridges
+         what changed since. -->
+    <PackageReference Include="Jellyfin.Controller" Version="10.11.0" ExcludeAssets="runtime" />
+    <!-- Jellyfin 10.11.0 ships 9.0.10 (Directory.Packages.props at v10.11.0). .Core: the API alone;
+         the full package's native SQLite (SQLitePCLRaw 2.1.10) fails NuGet's audit
+         (GHSA-2m69-gcr7-jv3q), and the plugin never ships it: the server's own is used. -->
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="9.0.10" ExcludeAssets="runtime" />
   </ItemGroup>
 
   <ItemGroup>

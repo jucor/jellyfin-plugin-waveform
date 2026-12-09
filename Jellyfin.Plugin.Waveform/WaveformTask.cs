@@ -202,7 +202,7 @@ public class WaveformTask : IScheduledTask
         try
         {
             var wanted = todo.Select(t => t.Track.Id).ToHashSet();
-            foreach (var user in _userManager.GetUsers())
+            foreach (var user in JellyfinCompat.Users(_userManager))
             {
                 var played = _libraryManager.GetItemList(new InternalItemsQuery(user)
                 {

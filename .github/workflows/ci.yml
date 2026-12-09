@@ -26,6 +26,8 @@ jobs:
     env:
       DOTNET_NOLOGO: "1"
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      # The image has only the .NET 10 runtime: the net9.0 tests roll forward onto it.
+      DOTNET_ROLL_FORWARD: Major
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The build reads the commit from git, which refuses a checkout owned by another user.

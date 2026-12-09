@@ -21,8 +21,8 @@ Developed with Claude Code, Opus 5.5, effort Extra.
 
 ## Install
 
-Alpha (versions 0.x). Needs Jellyfin 12.3 or later, and has been tested on 12.3 only (Linux,
-in Docker); not tested on Windows, testers welcome!
+Alpha (versions 0.x). Needs Jellyfin 10.11.0 or later, and has been tested on 10.11.0 to 12.4
+(Linux, in Docker, on arm64 and amd64); not tested on Windows, testers welcome!
 
 1. Dashboard → **Plugins** → **Manage Repositories** → **New Repository**. Name it `Waveform`,
    with the **Repository URL**
