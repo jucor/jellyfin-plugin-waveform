@@ -62,7 +62,7 @@ exit 0
 EOF
 chmod +x "$t/bin/"*
 
-meta() {  # meta.json of a version
+meta() {  # meta.json of a version [and targetAbi]
   cat <<EOF
 {
   "category": "General",
@@ -72,7 +72,7 @@ meta() {  # meta.json of a version
   "name": "Waveform",
   "overview": "Alpha: test overview",
   "owner": "jucor",
-  "targetAbi": "12.3.0.0",
+  "targetAbi": "${2:-12.3.0.0}",
   "timestamp": "2026-12-06T23:05:00.0000000Z",
   "version": "$1",
   "status": "Active",
@@ -233,6 +233,40 @@ for step in gh curl commit push; do
   check "  then a rerun finishes it: one release, tagged at the built commit, listed on origin (rc $rc: $(tail -1 "$t/out"))" \
     '[ "$rc" = 0 ] && [ "$(creates)" = 1 ] && [ "$(git -C "$origin" rev-parse "v$version")" = "$built_at" ] && [ "$(origin_lists $version)" = 1 ] && in_step'
 done
+
+# --- the 10.11 line frozen below the 12.x one: a 12.x server can run a 10.11 build too, and
+# installs the highest version it may run, so a 10.11 entry above the newest 12.x one would
+# downgrade it.
+listing() {  # listing VERSION:TARGETABI...: a committed manifest.json of those entries
+  local entries=""
+  for e in "$@"; do entries+="${entries:+,}{\"version\": \"${e%%:*}\", \"targetAbi\": \"${e#*:}\", \"checksum\": \"00\"}"; done
+  printf '[{"guid": "6460bde7-334e-47fa-b25d-f5c662e0333a", "name": "Waveform", "versions": [%s]}]\n' "$entries" > "$repo/manifest.json"
+  g add manifest.json && g commit -q -m listing && g push -q origin main 2>/dev/null
+}
+fresh
+meta "$version" 10.11.0.0 > "$repo/meta.json" && g commit -q -am "a 10.11 build" && g push -q origin main 2>/dev/null
+listing 9.8.7.1:12.0.0.0 9.8.7.0:10.11.0.0
+release "$version" && rc=0 || rc=$?
+check "refuses to list a 10.11 build above the newest 12.x one (rc $rc)" \
+  '[ "$rc" != 0 ] && grep -q "^REFUSED.*10.11" "$t/out" && [ "$(git -C "$repo" status --porcelain manifest.json)" = "" ]'
+
+fresh
+meta "$version" 10.11.0.0 > "$repo/meta.json" && g commit -q -am "a 10.11 build" && g push -q origin main 2>/dev/null
+listing 9.8.7.5:10.11.0.0 9.8.7.4:10.11.0.0
+release "$version" && rc=0 || rc=$?
+check "lists a 10.11 build when there is no 12.x one, as at 0.5.0.0 (rc $rc)" '[ "$rc" = 0 ]'
+
+fresh
+meta "$version" 10.11.0.0 > "$repo/meta.json" && g commit -q -am "a 10.11 build" && g push -q origin main 2>/dev/null
+listing 9.9.0.0:12.0.0.0 9.8.0.0:10.11.0.0
+release "$version" && rc=0 || rc=$?
+check "lists a 10.11 build below the newest 12.x one (rc $rc)" '[ "$rc" = 0 ]'
+
+fresh
+listing 9.8.7.9:10.11.0.0 9.8.7.0:12.0.0.0
+release "$version" --publish && rc=0 || rc=$?
+check "refuses to publish a 12.x build that would still sit below a 10.11 one (rc $rc)" \
+  '[ "$rc" != 0 ] && grep -q "^REFUSED.*10.11" "$t/out" && nothing_made'
 
 for ci in none failure running; do
   fresh

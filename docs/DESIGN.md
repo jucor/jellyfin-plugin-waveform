@@ -361,3 +361,16 @@ older ones at startup (`PluginManager.DiscoverPlugins`), so a `Waveform_1.*` fol
 
 New versions are not installed by themselves: the plugin's `meta.json` turns auto-update off,
 and Jellyfin keeps that setting.
+
+**Jellyfin 10.11 is frozen when 12.x first needs its own build** (Julien's decision,
+2026-12-09, as the official plugins do). Until the plugin first needs a feature only 12.x has,
+one .NET 9 DLL with `targetAbi` 10.11.0.0 serves 10.11.0 and later, as 0.5.0.0 does. When that
+feature lands, the last 10.11 build stays in `manifest.json` for good, so that 10.11 servers
+keep finding it; from then on only 12.x builds (.NET 10, `targetAbi` 12.0.0.0 or higher) are
+published, and no 10.11 release follows, not even a fix. It is safe because Jellyfin offers
+only the versions whose `targetAbi` is no higher than its own version and takes the highest of
+them (`InstallationManager.GetCompatibleVersions`: the filter at lines 265-266 and the order at
+277 at v10.11.11, lines 270-271 and 282 at v12.3): 10.11 servers never see a 12.x build, and
+12.x servers take the newest 12.x one. The trap: a 12.x server can run the 10.11 build too, so a
+10.11 entry numbered above the newest 12.x entry would quietly downgrade it. `tools/release.sh`
+refuses such a manifest.

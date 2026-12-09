@@ -46,6 +46,22 @@ bad_versions() {
            (test("^[0-9]+(\\.[0-9]+){1,3}$") and (split(".") | all(length <= 10 and tonumber <= 2147483647))) | not))
          | join(", ")'
 }
+# The 10.11 line is frozen below the 12.x one (docs/DESIGN.md, Versions): Jellyfin offers the
+# versions whose targetAbi is no higher than its own and installs the highest
+# (InstallationManager.GetCompatibleVersions at v10.11.11 and v12.3), and a 12.x server can run a
+# 10.11 build too, so an entry of an older line above the newest of a newer line would downgrade
+# the newer servers. Prints each such pair of lines.
+bad_lines() {
+  jq -r 'def num: split(".") | map(tonumber) | . + [0, 0, 0, 0] | .[:4];
+         [.[0].versions[]? | {line: ((.targetAbi // "0") | split(".")[0] | tonumber), version}]
+         | group_by(.line)
+         | map({line: .[0].line, newest: (map(.version) | max_by(num))})
+         | . as $lines
+         | [range(length) as $i | range($i + 1; length) as $j
+            | select(($lines[$i].newest | num) >= ($lines[$j].newest | num))
+            | "\($lines[$i].newest) for \($lines[$i].line).x is not below \($lines[$j].newest) for \($lines[$j].line).x"]
+         | join("; ")'
+}
 listed_at() {  # the checksum VERSION has in manifest.json at a commit, or nothing
   { git show "$1:manifest.json" 2>/dev/null || echo '[]'; } \
     | jq -r --arg v "$version" '[.[0].versions[]? | select(.version == $v) | .checksum] | first // empty'
@@ -115,6 +131,11 @@ PY
                 owner: $m.owner, category: $m.category, versions: ([$entry] + (.versions // []))})' \
     <<<"$committed" > "$here/manifest.json"
   [ -z "$(bad_versions < "$here/manifest.json")" ] || refuse "the new manifest.json lists a version .NET cannot parse"
+  lines=$(bad_lines < "$here/manifest.json")
+  if [ -n "$lines" ]; then
+    git checkout -q -- manifest.json 2>/dev/null || rm -f "$here/manifest.json"
+    refuse "a server of the newer line would install the older line's build: $lines (Jellyfin 10.11 is frozen below 12.x)"
+  fi
   echo "listed $version in manifest.json, checksum $checksum"
   echo
   echo "The public steps (Julien's yes first), once CI has passed on $built:"

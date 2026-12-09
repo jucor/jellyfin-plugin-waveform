@@ -57,6 +57,10 @@ Rules for any agent or person editing it, each with the reason in one line. The 
   (`Microsoft.Data.Sqlite.Core` 9.0.10, as Jellyfin 10.11.0 ships it, `ExcludeAssets="runtime"`;
   `.Core` because the full package's native SQLite fails NuGet's audit, GHSA-2m69-gcr7-jv3q, and
   the plugin never ships it). Why: the server's own copy is the one that loads.
+- **10.11 is frozen when 12.x first needs its own build** (docs/DESIGN.md, Versions): the last
+  10.11 build stays in `manifest.json`, then only 12.x builds are released, no 10.11 fix.
+  `tools/release.sh` refuses a 10.11 entry numbered above the newest 12.x one. Why: a 12.x
+  server installs the highest version it can run, the 10.11 build included.
 - **refcheck and the e2e matrix on every release** (`tools/refcheck.sh`, `e2e/run_e2e.py
   --watcher`; CI runs both on every version of `e2e/versions.json`). Why: they catch a missing
   member before a user does.
