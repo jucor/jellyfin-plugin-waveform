@@ -346,6 +346,8 @@ def setup_server(lufs: bool) -> tuple[str, str]:
     api("POST", f"/Users/{second}/Policy", token, body={**policy, "EnableAllFolders": False, "EnabledFolders": []})
     second_token = api("POST", "/Users/AuthenticateByName", body={"Username": "second", "Pw": "e2e2"})["AccessToken"]
     no_fetchers = [{"Type": t, "MetadataFetchers": [], "ImageFetchers": []} for t in ("MusicArtist", "MusicAlbum", "Audio")]
+    # A library added while the startup scan runs may never be scanned (seen on 12.1 in CI).
+    wait_for("the startup scan", lambda: scan_idle(token))
     api("POST", "/Library/VirtualFolders", token,
         query={"name": "Music", "collectionType": "music", "paths": at(MEDIA, "music"), "refreshLibrary": "true"},
         body={"LibraryOptions": {"EnableRealtimeMonitor": False, "EnableLUFSScan": lufs, "TypeOptions": no_fetchers}})

@@ -42,5 +42,36 @@ class StoredIdsTest(unittest.TestCase):
                 opened[0].execute("SELECT 1")
 
 
+class SetupServerTest(unittest.TestCase):
+    def test_adds_the_library_once_the_startup_scan_is_over(self) -> None:
+        # A library added while the startup scan runs may never be scanned (seen on 12.1 in CI),
+        # so the library is added only once Jellyfin reports the scan idle.
+        calls: list[tuple[str, str]] = []
+        scan_polls = iter(["Running", "Running", "Idle"])
+
+        def fake_api(method, path, token=None, body=None, query=None):
+            calls.append((method, path))
+            if path == "/System/Info/Public":
+                return {"StartupWizardCompleted": False}
+            if path == "/Users/AuthenticateByName":
+                return {"AccessToken": "token-from-the-fake"}
+            if path == "/Users/New":
+                return {"Id": "second-user"}
+            if path == "/Users/second-user":
+                return {"Policy": {}}
+            if path == "/ScheduledTasks":
+                return [{"Key": "RefreshLibrary", "State": next(scan_polls, "Idle")}]
+            return {}
+
+        saved = run_e2e.api, run_e2e.time.sleep
+        run_e2e.api, run_e2e.time.sleep = fake_api, lambda _: None
+        try:
+            run_e2e.setup_server(lufs=False)
+        finally:
+            run_e2e.api, run_e2e.time.sleep = saved
+        added = calls.index(("POST", "/Library/VirtualFolders"))
+        self.assertEqual(calls[:added].count(("GET", "/ScheduledTasks")), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
