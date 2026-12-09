@@ -39,8 +39,8 @@ Then the tests, then any limits, numbered, each starting with its status: "New i
 
 - **Words with one reading**: "higher", "behind" or "after" can mean two things (a bigger number
   or further up a page; later in time or further along), so name the axis instead ("further into
-  the track", "more recent"). Use the project's own terms (the README's), and real examples,
-  checked, never hypothetical.
+  the track", "more recent"). Use the project's own terms (the README's and `docs/DESIGN.md`'s),
+  and real examples, checked, never hypothetical.
 - **AI assistance is welcome, and disclosed**: one line at the end of the body naming the
   model(s) used. You must understand every change and be able to explain it; no unreviewed dumps.
 

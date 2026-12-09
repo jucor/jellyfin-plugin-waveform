@@ -1,7 +1,7 @@
 # Working on this repository
 
-Rules for any agent or person editing it, each with the reason in one line. The README says what
-the plugin does; this file says how to change it.
+Rules for any agent or person editing it, each with the reason in one line. The README and
+`docs/DESIGN.md` say what the plugin does; this file says how to change it.
 
 ## Evidence
 
@@ -30,8 +30,8 @@ the plugin does; this file says how to change it.
 
 - **Smallest diff, in the repository's own style**: comments that say why, XML docs, braces,
   names like the neighbouring files'. Why: every hunk must be readable and justifiable.
-- **Every tunable is a named constant in `Tunables.cs`**, documented in the README's table. Why:
-  one place to find and change them.
+- **Every tunable is a named constant in `Tunables.cs`**, documented in the table of
+  `docs/DESIGN.md`. Why: one place to find and change them.
 - **No user-facing setting without a visible label and a one-line explanation on the settings
   page**, nothing hover-only. Why: a user must see what each control does without hunting.
 - **The plugin never writes a loudness value or gain of its own**: levels live only in
