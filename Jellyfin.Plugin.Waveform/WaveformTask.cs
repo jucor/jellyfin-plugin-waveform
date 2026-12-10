@@ -56,6 +56,9 @@ public class WaveformTask : IScheduledTask
         _logger = logger;
     }
 
+    /// <summary>Gets how many times one run decodes a track whose file keeps changing.</summary>
+    internal int TriesPerRun { get; init; } = Tunables.TriesPerRun;
+
     /// <inheritdoc />
     public string Name => "Compute audio waveforms";
 
@@ -76,15 +79,15 @@ public class WaveformTask : IScheduledTask
         // (Jellyfin drops a queued task still running when some other task ends first), so before
         // ending, the run looks at the library again for tracks added meanwhile, or whose file was
         // rewritten meanwhile (the watcher's own request to run again is dropped the same way). A
-        // track is not tried twice in a run from the same file.
-        var tried = new HashSet<(Guid Id, FileStamp Source)>();
+        // track is not tried twice in a run from the same file, nor more than TriesPerRun times.
+        var tried = new Dictionary<Guid, (FileStamp Source, int Times)>();
         IReadOnlyList<BaseItem> tracks;
         int analysed = 0, failed = 0, round = 0;
         double reported = 0;
         while (true)
         {
             tracks = ListTracks();
-            var todo = InPlayOrder(ToAnalyse(tracks, tried));
+            var todo = InPlayOrder(ToAnalyse(tracks, tried, TriesPerRun));
             if (todo.Count == 0)
             {
                 break;
@@ -98,7 +101,7 @@ public class WaveformTask : IScheduledTask
                 // waveform must be stored under the stamp of the file decoded.
                 var (track, listed) = todo[i];
                 var source = FileStamp.Of(track.Path) ?? listed;
-                tried.Add((track.Id, source));
+                tried[track.Id] = (source, tried.GetValueOrDefault(track.Id).Times + 1);
                 Envelopes? envelopes;
                 try
                 {
@@ -120,7 +123,8 @@ public class WaveformTask : IScheduledTask
                     analysed++;
                 }
 
-                // The first round is the run; later ones (tracks added meanwhile) are short.
+                // Only the first round moves the bar: later ones (tracks added or rewritten
+                // meanwhile) come after it shows 100 %.
                 if (round == 1)
                 {
                     reported = 100.0 * (i + 1) / todo.Count;
@@ -164,27 +168,28 @@ public class WaveformTask : IScheduledTask
     /// this run from their file as it is now. A damaged database is set aside first, and
     /// everything is then to do.
     /// </summary>
-    private List<(BaseItem Track, FileStamp Source)> ToAnalyse(IReadOnlyList<BaseItem> tracks, HashSet<(Guid Id, FileStamp Source)> tried)
+    private List<(BaseItem Track, FileStamp Source)> ToAnalyse(IReadOnlyList<BaseItem> tracks, Dictionary<Guid, (FileStamp Source, int Times)> tried, int triesPerRun)
     {
         try
         {
-            return Stamped(tracks, tried).Where(t => _store.NeedsAnalysis(t.Track.Id, t.Source)).ToList();
+            return Stamped(tracks, tried, triesPerRun).Where(t => _store.NeedsAnalysis(t.Track.Id, t.Source)).ToList();
         }
         catch (SqliteException e) when (e.SqliteErrorCode is 11 or 26)
         {
             // SQLITE_CORRUPT or SQLITE_NOTADB: only computed data is lost, and computed again.
             _logger.LogError(e, "The waveform database is damaged: setting it aside and starting a new one");
             _store.SetAsideDamagedDatabase();
-            return Stamped(tracks, tried).Where(t => _store.NeedsAnalysis(t.Track.Id, t.Source)).ToList();
+            return Stamped(tracks, tried, triesPerRun).Where(t => _store.NeedsAnalysis(t.Track.Id, t.Source)).ToList();
         }
     }
 
     // A track that is not a file here (no path, a stream URL, a missing file) has no stamp.
-    private static IEnumerable<(BaseItem Track, FileStamp Source)> Stamped(IReadOnlyList<BaseItem> tracks, HashSet<(Guid Id, FileStamp Source)> tried)
+    private static IEnumerable<(BaseItem Track, FileStamp Source)> Stamped(IReadOnlyList<BaseItem> tracks, Dictionary<Guid, (FileStamp Source, int Times)> tried, int triesPerRun)
     {
         foreach (var track in tracks)
         {
-            if (FileStamp.Of(track.Path) is { } source && !tried.Contains((track.Id, source)))
+            if (FileStamp.Of(track.Path) is { } source
+                && !(tried.TryGetValue(track.Id, out var before) && (before.Source == source || before.Times >= triesPerRun)))
             {
                 yield return (track, source);
             }

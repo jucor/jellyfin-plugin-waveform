@@ -95,6 +95,9 @@ public sealed class WaveformTaskTests : IDisposable
         return NewTask().ExecuteAsync(new Recorder(_progress), cancellationToken);
     }
 
+    // Not Tunables.TriesPerRun, so no test can pass by falling back to it.
+    private const int TriesPerRun = 3;
+
     private WaveformTask NewTask() => new(
         _library.Object,
         _store,
@@ -102,7 +105,10 @@ public sealed class WaveformTaskTests : IDisposable
         _users.Object,
         _userData.Object,
         Mock.Of<ILocalizationManager>(),
-        NullLogger<WaveformTask>.Instance);
+        NullLogger<WaveformTask>.Instance)
+    {
+        TriesPerRun = TriesPerRun,
+    };
 
     private IReadOnlyList<double>? Samples(BaseItem track) => _store.ReadCurrent(track.Id, FileStamp.Of(track.Path))?.Samples;
 
@@ -263,6 +269,24 @@ public sealed class WaveformTaskTests : IDisposable
 
         Assert.NotNull(Samples(first));
         Assert.Equal(new[] { first.Path, second.Path, first.Path }, Analysed());
+    }
+
+    [Fact]
+    public async Task AFileStillBeingWrittenEndsTheRunAfterSoManyTries()
+    {
+        // A download or a copy still writing into the library changes the file during every
+        // decode: the run must end all the same, and leave it to the next run.
+        var growing = Track("growing.flac");
+        OnDecode = "printf 'more' >> \"$2\"";
+        using var cancel = new CancellationTokenSource();
+        var run = Run(cancel.Token, growing);
+
+        var ended = await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10))) == run;
+        await cancel.CancelAsync();
+        await Record.ExceptionAsync(() => run);
+
+        Assert.True(ended, "the run never ended");
+        Assert.Equal(Enumerable.Repeat(growing.Path, TriesPerRun), Analysed());
     }
 
     [Fact]

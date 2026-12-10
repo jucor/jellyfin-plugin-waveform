@@ -28,6 +28,13 @@ public static class Tunables
     /// <summary>How long ffmpeg may take on one track before it is killed and the track skipped.</summary>
     public static readonly TimeSpan FfmpegTimeout = TimeSpan.FromMinutes(5);
 
+    /// <summary>
+    /// How many times one run decodes a track: once, and again if its file changed since (a
+    /// tagger working through the tracks being analysed). A file that changes during every decode
+    /// (a download or a copy still writing) is left to the next run once this is reached.
+    /// </summary>
+    public const int TriesPerRun = 2;
+
     /// <summary>How often the scheduled task runs, unless changed in the dashboard.</summary>
     public static readonly TimeSpan TaskInterval = TimeSpan.FromHours(24);
 
