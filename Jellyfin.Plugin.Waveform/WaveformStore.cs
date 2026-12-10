@@ -14,7 +14,7 @@ namespace Jellyfin.Plugin.Waveform;
 /// Jellyfin's own database takes no tables from plugins, so the plugin keeps its own file, as
 /// Jellyfin's Playback Reporting plugin does. It uses the server's own Microsoft.Data.Sqlite.
 /// </remarks>
-public sealed class WaveformStore
+public sealed class WaveformStore : IAnalysedFiles
 {
     private const string DatabaseName = "waveforms.db";
 
@@ -116,6 +116,30 @@ public sealed class WaveformStore
         command.Parameters.AddWithValue("$slice", SampleDuration);
         command.Parameters.AddWithValue("$window", LoudnessWindowDuration);
         return command.ExecuteScalar() is null;
+    }
+
+    /// <inheritdoc />
+    public bool FileChangedSinceAnalysis(Guid itemId, FileStamp? source)
+    {
+        if (source is null || !File.Exists(DatabasePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var connection = Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT DateModified, Size FROM Waveforms WHERE ItemId = $id";
+            command.Parameters.AddWithValue("$id", Key(itemId));
+            using var reader = command.ExecuteReader();
+            return reader.Read() && (reader.GetInt64(0) != source.DateModified.Ticks || reader.GetInt64(1) != source.Size);
+        }
+        catch (SqliteException)
+        {
+            // A damaged database: nothing to tell; the task sets it aside.
+            return false;
+        }
     }
 
     /// <summary>

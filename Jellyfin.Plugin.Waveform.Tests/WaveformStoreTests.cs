@@ -109,6 +109,26 @@ public sealed class WaveformStoreTests : IDisposable
     }
 
     [Fact]
+    public void TellsATrackWhoseFileWasRewrittenSinceItsAnalysis()
+    {
+        Store().Write(Item, Source, new[] { 0.25 }, new[] { -20.0 });
+
+        Assert.True(Store().FileChangedSinceAnalysis(Item, Source with { DateModified = Source.DateModified.AddTicks(1) }));
+        Assert.True(Store().FileChangedSinceAnalysis(Item, Source with { Size = Source.Size + 1 }));
+        Assert.False(Store().FileChangedSinceAnalysis(Item, Source with { }));
+    }
+
+    [Fact]
+    public void ATrackNeverAnalysedOrWhoseFileIsGoneWasNotRewritten()
+    {
+        Assert.False(Store().FileChangedSinceAnalysis(Item, Source)); // no database yet
+        Store().Write(Other, Source, new[] { 0.25 });
+        Assert.False(Store().FileChangedSinceAnalysis(Item, Source with { Size = Source.Size + 1 }));
+        Store().Write(Item, Source, new[] { 0.25 });
+        Assert.False(Store().FileChangedSinceAnalysis(Item, null));
+    }
+
+    [Fact]
     public void AWaveformWithoutLoudnessIsCurrentButHasNoLoudness()
     {
         Store().Write(Item, Source, new[] { 0.25 });
@@ -169,6 +189,9 @@ public sealed class WaveformStoreTests : IDisposable
         StoredWaveform? waveform = null;
         Assert.Null(Record.Exception(() => waveform = Store().ReadCurrent(Item, Source)));
         Assert.Null(waveform);
+        var changed = true;
+        Assert.Null(Record.Exception(() => changed = Store().FileChangedSinceAnalysis(Item, Source)));
+        Assert.False(changed);
     }
 
     [Fact]

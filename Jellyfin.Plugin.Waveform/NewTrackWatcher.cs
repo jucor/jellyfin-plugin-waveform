@@ -16,7 +16,8 @@ namespace Jellyfin.Plugin.Waveform;
 
 /// <summary>
 /// Queues the waveform task, and Jellyfin's Audio Normalization if asked, once music tracks have
-/// been added and the library has been quiet for a while. A folder moved into the library is
+/// been added and the library has been quiet for a while; the waveform task alone for tracks whose
+/// file was rewritten since their waveform was computed. A folder moved into the library is
 /// picked up by the realtime monitor's refresh of that folder, which never runs the post-scan hook
 /// (<see cref="WaveformPostScanTask"/>): Jellyfin runs those only at the end of a full library
 /// scan (LibraryManager.PerformLibraryValidation).
@@ -34,9 +35,11 @@ public sealed class NewTrackWatcher : IHostedService
     private readonly ILibraryManager _libraryManager;
     private readonly ITaskManager _taskManager;
     private readonly IProviderManager _providerManager;
+    private readonly IAnalysedFiles _analysedFiles;
     private readonly ILogger<NewTrackWatcher> _logger;
     private readonly Lock _lock = new();
     private readonly Dictionary<Guid, int> _refreshing = new(); // music folders being refreshed, and how many times over
+    private readonly HashSet<Guid> _rewritten = new(); // tracks whose file changed since their waveform was computed, since the last run was queued
     private ITimer? _timer;
     private int _added; // tracks added since the last run was queued
     private bool _normalizeAgain; // Audio Normalization was cancelled: run it again
@@ -52,12 +55,14 @@ public sealed class NewTrackWatcher : IHostedService
     /// <param name="libraryManager">Reports added and updated items, whether a scan runs, and each folder's library type.</param>
     /// <param name="taskManager">Runs, and cancels, the scheduled tasks.</param>
     /// <param name="providerManager">Reports when a folder's refresh starts and ends.</param>
+    /// <param name="analysedFiles">Tells a track whose file was rewritten since its waveform was computed.</param>
     /// <param name="logger">Where each queued run, and any failure to queue it, is reported.</param>
-    public NewTrackWatcher(ILibraryManager libraryManager, ITaskManager taskManager, IProviderManager providerManager, ILogger<NewTrackWatcher> logger)
+    public NewTrackWatcher(ILibraryManager libraryManager, ITaskManager taskManager, IProviderManager providerManager, IAnalysedFiles analysedFiles, ILogger<NewTrackWatcher> logger)
     {
         _libraryManager = libraryManager;
         _taskManager = taskManager;
         _providerManager = providerManager;
+        _analysedFiles = analysedFiles;
         _logger = logger;
     }
 
@@ -107,6 +112,7 @@ public sealed class NewTrackWatcher : IHostedService
             _timer?.Dispose();
             _timer = null;
             _added = 0;
+            _rewritten.Clear();
             _normalizeAgain = false;
             _held = false;
             _heldSince = null;
@@ -151,9 +157,19 @@ public sealed class NewTrackWatcher : IHostedService
         var kind = e.Item.GetBaseItemKind();
         if (IsTrack(e.Item) || kind == BaseItemKind.MusicAlbum)
         {
+            // Outside the lock: it reads the file's stamp and the database.
+            var rewritten = IsTrack(e.Item) && WasRewritten(e.Item);
             lock (_lock)
             {
-                _timer?.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
+                if (_timer is not null)
+                {
+                    if (rewritten)
+                    {
+                        _rewritten.Add(e.Item.Id);
+                    }
+
+                    _timer.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
+                }
             }
         }
 
@@ -163,6 +179,24 @@ public sealed class NewTrackWatcher : IHostedService
         if ((kind == BaseItemKind.Audio || kind == BaseItemKind.MusicAlbum) && e.Item.LUFS is null)
         {
             CancelAudioNormalization(e.Item.Name);
+        }
+    }
+
+    // A file changed since its waveform was computed (new tags or lyrics written into it): the
+    // stamps differ, so the waveform is no longer served until a run computes it again. A track
+    // with no waveform yet is not counted: it was counted when added, or is left to the daily run.
+    private bool WasRewritten(BaseItem track)
+    {
+        try
+        {
+            return FileStamp.Of(track.Path) is { } source && _analysedFiles.FileChangedSinceAnalysis(track.Id, source);
+        }
+#pragma warning disable CA1031 // An event handler must not throw into the save.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.LogWarning(ex, "Could not tell whether the file of {Item} changed since its waveform was computed", track.Name);
+            return false;
         }
     }
 
@@ -285,7 +319,7 @@ public sealed class NewTrackWatcher : IHostedService
         {
             lock (_lock)
             {
-                if (_timer is null || (_added == 0 && !_normalizeAgain))
+                if (_timer is null || (_added == 0 && _rewritten.Count == 0 && !_normalizeAgain))
                 {
                     return;
                 }
@@ -294,10 +328,11 @@ public sealed class NewTrackWatcher : IHostedService
             var settings = Settings();
             var normalization = settings.QueueAudioNormalizationOnNewTracks ? AudioNormalization() : null;
             int added;
+            int rewritten;
             bool normalizeAgain;
             lock (_lock)
             {
-                if (_timer is null || (_added == 0 && !_normalizeAgain))
+                if (_timer is null || (_added == 0 && _rewritten.Count == 0 && !_normalizeAgain))
                 {
                     return;
                 }
@@ -325,8 +360,10 @@ public sealed class NewTrackWatcher : IHostedService
                 }
 
                 added = _added;
+                rewritten = _rewritten.Count;
                 normalizeAgain = _normalizeAgain;
                 _added = 0;
+                _rewritten.Clear();
                 _normalizeAgain = false;
                 _heldSince = null;
                 _reportedHeld = false;
@@ -337,11 +374,13 @@ public sealed class NewTrackWatcher : IHostedService
             // each task that is idle by then and dropping the others (TaskManager.QueueScheduledTask
             // and ExecuteQueuedTasks). The waveform task may be parked so: it writes only its own
             // database, and looks at the library again before it ends.
-            if (added > 0 && settings.QueueWaveformsOnNewTracks)
+            if ((added > 0 || rewritten > 0) && settings.QueueWaveformsOnNewTracks)
             {
-                Queue(added, "Compute audio waveforms", () => _taskManager.QueueScheduledTask<WaveformTask>());
+                Queue(added, rewritten, "Compute audio waveforms", () => _taskManager.QueueScheduledTask<WaveformTask>());
             }
 
+            // Not for a rewritten track: its level is kept, and the task measures only tracks
+            // that have none (AudioNormalizationTask).
             if ((added > 0 || normalizeAgain) && settings.QueueAudioNormalizationOnNewTracks)
             {
                 if (normalization is null)
@@ -350,7 +389,7 @@ public sealed class NewTrackWatcher : IHostedService
                 }
                 else
                 {
-                    Queue(added, normalization.Name, () => _taskManager.QueueScheduledTask(normalization.ScheduledTask, new TaskOptions()));
+                    Queue(added, 0, normalization.Name, () => _taskManager.QueueScheduledTask(normalization.ScheduledTask, new TaskOptions()));
                 }
             }
         }
@@ -383,12 +422,20 @@ public sealed class NewTrackWatcher : IHostedService
         _timer?.Change(QuietPeriod, Timeout.InfiniteTimeSpan);
     }
 
-    private void Queue(int added, string task, Action queue)
+    private void Queue(int added, int rewritten, string task, Action queue)
     {
         try
         {
             queue();
-            if (added > 0)
+            if (rewritten > 0 && added > 0)
+            {
+                _logger.LogInformation("{Added} music tracks added and {Rewritten} whose file changed, then the library quiet for {Seconds} s: queued {Task}", added, rewritten, QuietPeriod.TotalSeconds, task);
+            }
+            else if (rewritten > 0)
+            {
+                _logger.LogInformation("{Count} music tracks whose file changed, then the library quiet for {Seconds} s: queued {Task}", rewritten, QuietPeriod.TotalSeconds, task);
+            }
+            else if (added > 0)
             {
                 _logger.LogInformation("{Count} music tracks added, then the library quiet for {Seconds} s: queued {Task}", added, QuietPeriod.TotalSeconds, task);
             }
@@ -402,7 +449,14 @@ public sealed class NewTrackWatcher : IHostedService
         catch (Exception e)
 #pragma warning restore CA1031
         {
-            _logger.LogError(e, "Could not queue {Task} for the {Count} music tracks added", task, added);
+            if (rewritten > 0)
+            {
+                _logger.LogError(e, "Could not queue {Task} for the {Count} music tracks added and {Rewritten} whose file changed", task, added, rewritten);
+            }
+            else
+            {
+                _logger.LogError(e, "Could not queue {Task} for the {Count} music tracks added", task, added);
+            }
         }
     }
 }

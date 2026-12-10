@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,7 +20,7 @@ using Xunit;
 
 namespace Jellyfin.Plugin.Waveform.Tests;
 
-public sealed class NewTrackWatcherTests
+public sealed class NewTrackWatcherTests : IDisposable
 {
     // Not Tunables.NewTrackQuietPeriod, so no test can pass by falling back to it.
     private static readonly TimeSpan Quiet = TimeSpan.FromSeconds(7);
@@ -31,6 +32,7 @@ public sealed class NewTrackWatcherTests
     // Nor Tunables.CancelsBeforeWarning.
     private const int CancelWarning = 2;
 
+    private readonly string _dir = Directory.CreateTempSubdirectory("waveform-watcher-").FullName;
     private readonly Mock<ILibraryManager> _library = new();
     private readonly Mock<ITaskManager> _tasks = new();
     private readonly Mock<IProviderManager> _providers = new();
@@ -38,6 +40,7 @@ public sealed class NewTrackWatcherTests
     private readonly ListLogger _log = new();
     private readonly PluginConfiguration _settings = new() { QueueWaveformsOnNewTracks = true, QueueAudioNormalizationOnNewTracks = false };
     private readonly Mock<IScheduledTaskWorker> _normalization = Worker("AudioNormalization");
+    private readonly WaveformStore _store;
     private readonly NewTrackWatcher _watcher;
     private readonly HashSet<Guid> _music = new();
     private bool _scanning;
@@ -45,6 +48,7 @@ public sealed class NewTrackWatcherTests
 
     public NewTrackWatcherTests()
     {
+        _store = new WaveformStore(Path.Combine(_dir, "waveforms"), 0.25, 2);
         _tasks.SetupGet(t => t.ScheduledTasks).Returns(new[] { Worker("RefreshLibrary").Object, _normalization.Object });
         _library.SetupGet(l => l.IsScanRunning).Returns(() => _scanning);
         _normalization.SetupGet(w => w.State).Returns(() => _normalizationState);
@@ -53,8 +57,14 @@ public sealed class NewTrackWatcherTests
         _watcher = Watcher(_library.Object, _tasks.Object, _providers.Object);
     }
 
+    public void Dispose()
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        Directory.Delete(_dir, true);
+    }
+
     private NewTrackWatcher Watcher(ILibraryManager library, ITaskManager tasks, IProviderManager providers) =>
-        new(library, tasks, providers, _log)
+        new(library, tasks, providers, _store, _log)
         {
             QuietPeriod = Quiet,
             HeldWarningAfter = HeldWarning,
@@ -114,6 +124,18 @@ public sealed class NewTrackWatcherTests
 
     private void Update(BaseItem item) =>
         _library.Raise(l => l.ItemUpdated += null, _library.Object, new ItemChangeEventArgs { Item = item });
+
+    // A track analysed from a real file, whose stamp the watcher can compare with the store's.
+    private Audio AnalysedTrack()
+    {
+        var track = new Audio { Id = Guid.NewGuid(), Path = Path.Combine(_dir, $"{Guid.NewGuid():N}.mp3") };
+        File.WriteAllBytes(track.Path, new byte[321]);
+        _store.Write(track.Id, FileStamp.Of(track.Path)!, new[] { 0.5 }, new[] { -20.0 });
+        return track;
+    }
+
+    // New tags or lyrics written into the file: another size.
+    private static void Rewrite(Audio track) => File.WriteAllBytes(track.Path, new byte[654]);
 
     private void WaveformsQueued(Times times) => _tasks.Verify(t => t.QueueScheduledTask<WaveformTask>(), times);
 
@@ -294,6 +316,60 @@ public sealed class NewTrackWatcherTests
         WaveformsQueued(Times.Never());
         _time.Advance(Tick);
         WaveformsQueued(Times.Once());
+    }
+
+    [Fact]
+    public async Task ATrackWhoseFileWasRewrittenGetsItsWaveformAgainButNoNewLevel()
+    {
+        // New tags or lyrics written into an analysed track's file: Jellyfin refreshes that item
+        // alone and saves it (ItemUpdated), adding nothing, and its waveform no longer matches.
+        _settings.QueueAudioNormalizationOnNewTracks = true;
+        await _watcher.StartAsync(CancellationToken.None);
+        var track = AnalysedTrack();
+        Rewrite(track);
+        Update(track);
+        _time.Advance(Quiet - Tick);
+        Update(track); // saved again: still one track
+        _time.Advance(Quiet - Tick);
+        WaveformsQueued(Times.Never());
+        _time.Advance(Tick);
+        WaveformsQueued(Times.Once());
+
+        // Its level stays: Audio Normalization only measures tracks that have none.
+        NormalizationQueued(Times.Never());
+        var queued = Assert.Single(_log.Entries);
+        Assert.Equal("1 music tracks whose file changed, then the library quiet for 7 s: queued Compute audio waveforms", queued.Message);
+    }
+
+    [Fact]
+    public async Task AddedAndRewrittenTracksShareOneRun()
+    {
+        await _watcher.StartAsync(CancellationToken.None);
+        var track = AnalysedTrack();
+        Add(Track());
+        Add(Track());
+        Rewrite(track);
+        Update(track);
+        _time.Advance(Quiet);
+
+        WaveformsQueued(Times.Once());
+        var queued = Assert.Single(_log.Entries);
+        Assert.Equal("2 music tracks added and 1 whose file changed, then the library quiet for 7 s: queued Compute audio waveforms", queued.Message);
+    }
+
+    [Fact]
+    public async Task ASavedTrackWhoseFileIsAsAnalysedOrNeverAnalysedQueuesNothing()
+    {
+        // A dashboard edit, or tags read again from an unchanged file. A track never analysed was
+        // counted when it was added, or is the daily run's (a file ffmpeg cannot read).
+        await _watcher.StartAsync(CancellationToken.None);
+        Update(AnalysedTrack());
+        var never = new Audio { Id = Guid.NewGuid(), Path = Path.Combine(_dir, "never.mp3") };
+        File.WriteAllBytes(never.Path, new byte[99]);
+        Update(never);
+        _time.Advance(Quiet * 3);
+
+        WaveformsQueued(Times.Never());
     }
 
     [Fact]
@@ -632,9 +708,10 @@ public sealed class NewTrackWatcherTests
         providers.VerifyRemove(p => p.RefreshCompleted -= It.IsAny<EventHandler<GenericEventArgs<BaseItem>>>(), Times.Once());
         providers.VerifyNoOtherCalls();
 
-        // And it is given nothing it could write with: no store, no item repository.
+        // And it is given nothing it could write with: no item repository, and of the store only
+        // its read-only question.
         var needs = typeof(NewTrackWatcher).GetConstructors().Single().GetParameters().Select(p => p.ParameterType);
-        Assert.Equal(new[] { typeof(ILibraryManager), typeof(ITaskManager), typeof(IProviderManager), typeof(ILogger<NewTrackWatcher>) }, needs);
+        Assert.Equal(new[] { typeof(ILibraryManager), typeof(ITaskManager), typeof(IProviderManager), typeof(IAnalysedFiles), typeof(ILogger<NewTrackWatcher>) }, needs);
     }
 
     [Fact]

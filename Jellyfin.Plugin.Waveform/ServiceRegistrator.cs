@@ -19,6 +19,8 @@ public class ServiceRegistrator : IPluginServiceRegistrator
             Plugin.Instance!.DataFolderPath,
             Tunables.SampleDuration,
             Tunables.SampleDecimals));
+        // The same store, seen through its one read-only question, for the watcher.
+        serviceCollection.AddSingleton<IAnalysedFiles>(services => services.GetRequiredService<WaveformStore>());
         serviceCollection.AddSingleton<PeakExtractor>();
         serviceCollection.AddHostedService<WaveformCleanup>();
         serviceCollection.AddHostedService<NewTrackWatcher>();
