@@ -1,6 +1,6 @@
 {
   "category": "General",
-  "changelog": "Alpha, one build for Jellyfin 10.11.0 and later. New in 0.5.1.0: a track whose file is rewritten (new tags or lyrics written into it) gets its waveform computed again a minute later, rather than at the next daily run; the first option on the settings page covers it. Audio Normalization is not started for such a track, which keeps its level.",
+  "changelog": "Alpha, one build for Jellyfin 10.11.0 and later. New in 0.5.2.0: a track whose file is rewritten (new tags or lyrics written into it) gets its waveform computed again a minute later, rather than at the next daily run; the first option on the settings page covers it. Audio Normalization is not started for such a track, which keeps its level.",
   "description": "Alpha: computes the peaks and the loudness of every music track in a scheduled task, and serves them at GET /Waveform/{itemId} and GET /Waveform/{itemId}/Loudness so apps can draw a waveform seek bar. GET /Waveform/Info tells an app the plugin is there. The task runs after each library scan and, unless turned off on its settings page, a minute after new tracks arrive (when Jellyfin's own Audio Normalization is also started for them) or a track's file is rewritten.",
   "guid": "6460bde7-334e-47fa-b25d-f5c662e0333a",
   "name": "Waveform",
@@ -8,7 +8,7 @@
   "owner": "jucor",
   "targetAbi": "10.11.0.0",
   "timestamp": "2026-12-10T14:00:00.0000000Z",
-  "version": "0.5.1.0",
+  "version": "0.5.2.0",
   "status": "Active",
   "autoUpdate": false,
   "imagePath": "",

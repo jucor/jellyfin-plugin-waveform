@@ -411,7 +411,7 @@ public sealed class NewTrackWatcher : IHostedService
         {
             _reportedHeld = true;
             _logger.LogWarning(
-                "New music tracks have waited {Minutes:F0} min for their tasks: {Refreshes} folder refresh(es) in flight ({Folders}), library scan running: {Scan}, Audio Normalization running: {Normalizing}",
+                "Music tracks, new or rewritten, have waited {Minutes:F0} min for their tasks: {Refreshes} folder refresh(es) in flight ({Folders}), library scan running: {Scan}, Audio Normalization running: {Normalizing}",
                 (now - _heldSince.Value).TotalMinutes,
                 _refreshing.Count,
                 string.Join(", ", _refreshing.Keys),
