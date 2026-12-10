@@ -184,7 +184,8 @@ public sealed class NewTrackWatcher : IHostedService
 
     // A file changed since its waveform was computed (new tags or lyrics written into it): the
     // stamps differ, so the waveform is no longer served until a run computes it again. A track
-    // with no waveform yet is not counted: it was counted when added, or is left to the daily run.
+    // with no waveform yet is not counted: it was counted when added, or is left to the next
+    // scheduled run or library scan.
     private bool WasRewritten(BaseItem track)
     {
         try

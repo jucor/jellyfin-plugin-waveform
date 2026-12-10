@@ -361,7 +361,8 @@ public sealed class NewTrackWatcherTests : IDisposable
     public async Task ASavedTrackWhoseFileIsAsAnalysedOrNeverAnalysedQueuesNothing()
     {
         // A dashboard edit, or tags read again from an unchanged file. A track never analysed was
-        // counted when it was added, or is the daily run's (a file ffmpeg cannot read).
+        // counted when it was added, or is left to the next scheduled run or library scan (a file
+        // ffmpeg cannot read).
         await _watcher.StartAsync(CancellationToken.None);
         Update(AnalysedTrack());
         var never = new Audio { Id = Guid.NewGuid(), Path = Path.Combine(_dir, "never.mp3") };

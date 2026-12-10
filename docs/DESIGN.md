@@ -180,7 +180,9 @@ books library is an `AudioBook` and does not count) and, once the library has be
   ends while the run goes on, and a file still being written (a download, a copy) must not keep
   the run going. Limits: a track with no waveform yet is not counted on a save (it was counted
   when added, or ffmpeg cannot read it and it is left to the next scheduled run or library
-  scan), whereas one analysed before that no longer decodes is tried again at each save; a file
+  scan), whereas one analysed before that no longer decodes is tried again at each save; a track
+  that reaches `TriesPerRun` in a run (rewritten twice, or read in the middle of a write) is left
+  to the watcher's next request, or the next scheduled run or library scan; a file
   changed without Jellyfin being told, or rewritten by a tagger that keeps its modification time
   (Jellyfin sees a change only beyond 1 s, BaseItemExtensions.cs:129), waits for the next
   scheduled run or library scan, which compare sizes too. Seen

@@ -165,8 +165,8 @@ public class WaveformTask : IScheduledTask
 
     /// <summary>
     /// Lists the tracks whose waveform or loudness is missing or out of date, and not tried yet in
-    /// this run from their file as it is now. A damaged database is set aside first, and
-    /// everything is then to do.
+    /// this run from their file as it is now, nor <paramref name="triesPerRun"/> times already. A
+    /// damaged database is set aside first, and everything is then to do.
     /// </summary>
     private List<(BaseItem Track, FileStamp Source)> ToAnalyse(IReadOnlyList<BaseItem> tracks, Dictionary<Guid, (FileStamp Source, int Times)> tried, int triesPerRun)
     {
