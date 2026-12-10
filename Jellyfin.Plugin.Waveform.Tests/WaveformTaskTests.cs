@@ -22,6 +22,7 @@ public sealed class WaveformTaskTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("waveform-task-").FullName;
     private readonly string _ffmpegLog;
+    private readonly string _au;
     private readonly WaveformStore _store;
     private readonly Mock<ILibraryManager> _library = new();
     private readonly Mock<IUserManager> _users = new();
@@ -34,20 +35,23 @@ public sealed class WaveformTaskTests : IDisposable
         _store = new WaveformStore(Path.Combine(_dir, "waveforms"), 0.2, 1);
         _ffmpegLog = Path.Combine(_dir, "ffmpeg.log");
         // 20 Hz mono, 8 frames: two 0.2 s slices peaking at 0.3 and 0.66.
-        var au = Path.Combine(_dir, "out.au");
-        File.WriteAllBytes(au, TestAudio.Au(20, 1, new[] { 0.3f, 0f, 0f, 0f, -0.66f, 0f, 0f, 0f }));
-        Script = $"""
-            while [ "$1" != "-i" ]; do shift; done
-            printf '%s\n' "$2" >> '{_ffmpegLog}'
-            case "$2" in
-              *bad*) echo 'Invalid data found when processing input' >&2; exit 1 ;;
-              *slow*) exec sleep 60 ;;
-            esac
-            cat '{au}'
-            """;
+        _au = Path.Combine(_dir, "out.au");
+        File.WriteAllBytes(_au, TestAudio.Au(20, 1, new[] { 0.3f, 0f, 0f, 0f, -0.66f, 0f, 0f, 0f }));
     }
 
-    private string Script { get; }
+    private string Script => $"""
+        while [ "$1" != "-i" ]; do shift; done
+        printf '%s\n' "$2" >> '{_ffmpegLog}'
+        {OnDecode}
+        case "$2" in
+          *bad*) echo 'Invalid data found when processing input' >&2; exit 1 ;;
+          *slow*) exec sleep 60 ;;
+        esac
+        cat '{_au}'
+        """;
+
+    // Shell the fake ffmpeg runs as it starts decoding a file, which is "$2".
+    private string OnDecode { get; set; } = string.Empty;
 
     public void Dispose()
     {
@@ -229,6 +233,36 @@ public sealed class WaveformTaskTests : IDisposable
 
         Assert.Equal(new[] { first.Path, added.Path }, Analysed());
         Assert.NotNull(Loudness(added));
+    }
+
+    [Fact]
+    public async Task ATrackRewrittenBeforeTheRunReachesItIsStoredUnderItsNewStamp()
+    {
+        // A tagger rewrites the tracks of a batch while the run that analyses them goes on: what
+        // the run decodes is the new file, so it must be stored under the new file's stamp.
+        var first = Track("first.flac");
+        var later = Track("later.flac");
+        OnDecode = $"case \"$2\" in *first*) printf 'tags' >> '{later.Path}' ;; esac";
+
+        await Run(CancellationToken.None, first, later);
+
+        Assert.NotNull(Samples(later));
+        Assert.Equal(new[] { first.Path, later.Path }, Analysed()); // each decoded once
+    }
+
+    [Fact]
+    public async Task ATrackRewrittenAfterItWasDoneIsDoneAgainBeforeTheRunEnds()
+    {
+        // The watcher's request for another run is dropped if some other task ends while this
+        // one runs (TaskManager.ExecuteQueuedTasks), so the run itself must look again.
+        var first = Track("first.flac");
+        var second = Track("second.flac");
+        OnDecode = $"case \"$2\" in *second*) printf 'tags' >> '{first.Path}' ;; esac";
+
+        await Run(CancellationToken.None, first, second);
+
+        Assert.NotNull(Samples(first));
+        Assert.Equal(new[] { first.Path, second.Path, first.Path }, Analysed());
     }
 
     [Fact]

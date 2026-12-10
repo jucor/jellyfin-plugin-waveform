@@ -74,9 +74,10 @@ public class WaveformTask : IScheduledTask
         var clock = Stopwatch.StartNew();
         // Rounds: a library scan that ends while a long run goes on may not get another run
         // (Jellyfin drops a queued task still running when some other task ends first), so before
-        // ending, the run looks at the library again for tracks added meanwhile. A track tried
-        // once is not tried again in the same run.
-        var tried = new HashSet<Guid>();
+        // ending, the run looks at the library again for tracks added meanwhile, or whose file was
+        // rewritten meanwhile (the watcher's own request to run again is dropped the same way). A
+        // track is not tried twice in a run from the same file.
+        var tried = new HashSet<(Guid Id, FileStamp Source)>();
         IReadOnlyList<BaseItem> tracks;
         int analysed = 0, failed = 0, round = 0;
         double reported = 0;
@@ -93,8 +94,11 @@ public class WaveformTask : IScheduledTask
             for (var i = 0; i < todo.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var (track, source) = todo[i];
-                tried.Add(track.Id);
+                // The file as it is now, not as listed: a tagger may have rewritten it since, and the
+                // waveform must be stored under the stamp of the file decoded.
+                var (track, listed) = todo[i];
+                var source = FileStamp.Of(track.Path) ?? listed;
+                tried.Add((track.Id, source));
                 Envelopes? envelopes;
                 try
                 {
@@ -157,9 +161,10 @@ public class WaveformTask : IScheduledTask
 
     /// <summary>
     /// Lists the tracks whose waveform or loudness is missing or out of date, and not tried yet in
-    /// this run. A damaged database is set aside first, and everything is then to do.
+    /// this run from their file as it is now. A damaged database is set aside first, and
+    /// everything is then to do.
     /// </summary>
-    private List<(BaseItem Track, FileStamp Source)> ToAnalyse(IReadOnlyList<BaseItem> tracks, HashSet<Guid> tried)
+    private List<(BaseItem Track, FileStamp Source)> ToAnalyse(IReadOnlyList<BaseItem> tracks, HashSet<(Guid Id, FileStamp Source)> tried)
     {
         try
         {
@@ -175,11 +180,11 @@ public class WaveformTask : IScheduledTask
     }
 
     // A track that is not a file here (no path, a stream URL, a missing file) has no stamp.
-    private static IEnumerable<(BaseItem Track, FileStamp Source)> Stamped(IReadOnlyList<BaseItem> tracks, HashSet<Guid> tried)
+    private static IEnumerable<(BaseItem Track, FileStamp Source)> Stamped(IReadOnlyList<BaseItem> tracks, HashSet<(Guid Id, FileStamp Source)> tried)
     {
         foreach (var track in tracks)
         {
-            if (!tried.Contains(track.Id) && FileStamp.Of(track.Path) is { } source)
+            if (FileStamp.Of(track.Path) is { } source && !tried.Contains((track.Id, source)))
             {
                 yield return (track, source);
             }
