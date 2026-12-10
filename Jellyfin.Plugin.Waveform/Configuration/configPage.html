@@ -14,16 +14,18 @@
                         <p>When music tracks are added to the library, for example an album folder moved in, and then
                             the library is quiet for one minute (no other track arriving, no scan or folder refresh
                             going), the plugin can start these tasks for them at once,
-                            rather than leave them for the next full library scan or the next daily run. Either way the
+                            rather than leave them for the next full library scan or the next daily run. A track whose
+                            file is rewritten (new tags or lyrics written into it) loses its waveform until the task runs
+                            again, so the first option also starts the task for it. Either way the
                             task Compute audio waveforms still runs after every full library scan and on its schedule
                             (Dashboard, Scheduled Tasks, Library).</p>
                     </div>
                     <div class="checkboxContainer checkboxContainer-withDescription">
                         <label>
                             <input is="emby-checkbox" type="checkbox" id="QueueWaveformsOnNewTracks" />
-                            <span>Compute the waveforms of new music tracks one minute after they arrive</span>
+                            <span>Compute the waveforms of new music tracks, and of rewritten ones, one minute later</span>
                         </label>
-                        <div class="fieldDescription checkboxFieldDescription">Starts the task Compute audio waveforms for the new tracks, so a music app can draw their seek bar within minutes. Unticked, they wait for the next library scan or daily run.</div>
+                        <div class="fieldDescription checkboxFieldDescription">Starts the task Compute audio waveforms for the new tracks, and for tracks whose file was rewritten since their waveform was computed, so a music app can draw their seek bar within minutes. Unticked, they wait for the next library scan or daily run.</div>
                     </div>
                     <div class="checkboxContainer checkboxContainer-withDescription">
                         <label>

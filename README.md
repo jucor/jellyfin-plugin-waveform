@@ -32,10 +32,11 @@ Alpha (versions 0.x). Needs Jellyfin 10.11.0 or later, and has been tested on 10
 
 That's it. The waveforms are then computed in the background, by the scheduled task **Compute
 audio waveforms**: the first pass over a large library takes hours, recently played tracks first,
-and new tracks are done a minute after they arrive.
+and new tracks are done a minute after they arrive, as are tracks whose file is rewritten (new
+tags or lyrics).
 
 - **Settings** (Dashboard → Plugins → Waveform): two options, both on by default. One computes the
-  waveforms of new tracks a minute after they arrive; the other also starts Jellyfin's own
+  waveforms of new tracks, and of rewritten ones, a minute later; the other also starts Jellyfin's own
   **Audio Normalization** task for them on the spot -- disable to wait for Jellyfin's own daily schedule.
 - To **update**, go to**Plugins** → **Waveform** → **Revision History** and install the new version. No auto-update.
 - To **remove** it: **Plugins** → **Waveform** → **Uninstall**, then restart Jellyfin. The

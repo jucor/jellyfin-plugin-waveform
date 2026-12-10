@@ -10,7 +10,8 @@ public class PluginConfiguration : BasePluginConfiguration
 {
     /// <summary>
     /// Gets or sets a value indicating whether "Compute audio waveforms" is queued once music tracks
-    /// have been added and none has arrived for <see cref="Tunables.NewTrackQuietPeriod"/>.
+    /// have been added, or analysed ones have had their file rewritten, and none has arrived for
+    /// <see cref="Tunables.NewTrackQuietPeriod"/>.
     /// </summary>
     public bool QueueWaveformsOnNewTracks { get; set; } = true;
 

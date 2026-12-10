@@ -74,8 +74,9 @@ cannot collide with them.
   every 24 hours, or on demand from the dashboard; its schedule is edited there like any other
   task's. A fresh install runs it an hour after the server starts (Jellyfin's rule for interval
   tasks that never ran). **It is also queued after every full library scan** (an
-  `ILibraryPostScanTask`), and **one minute after new music tracks arrive** (from 0.4, unless
-  turned off: see [Settings](#settings)), so a track added to the library is analysed minutes
+  `ILibraryPostScanTask`), and **one minute after new music tracks arrive** (from 0.4) or an
+  analysed track's file is rewritten (from 0.5.1), unless turned off (see
+  [Settings](#settings)), so a track added to the library is analysed minutes
   later rather than at the next scheduled run. Jellyfin starts a queued task at once if it is
   idle; if it is running, the request waits until the next task to end, any task, and is then
   started if idle, dropped otherwise (`TaskManager.QueueScheduledTask` and `ExecuteQueuedTasks`).
@@ -155,13 +156,26 @@ books library is an `AudioBook` and does not count) and, once the library has be
 
 | Option on the settings page | Default | What it starts |
 |---|---|---|
-| Compute the waveforms of new music tracks | on | the task **Compute audio waveforms** |
+| Compute the waveforms of new music tracks, and of rewritten ones | on | the task **Compute audio waveforms** |
 | Measure the volume level of new music tracks | on | Jellyfin's own task **Audio Normalization** (key `AudioNormalization`) |
 
 - One run for a whole album: each new track restarts the 60 s wait. The realtime monitor itself
   waits `LibraryMonitorDelay` after the last file change (60 s by default, 15 s on the author's
   server) and then adds all the folder's new tracks at once; the extra minute lets a copy the
   monitor split into several refreshes finish first.
+- **A rewritten track** (new tags or lyrics written into a file already analysed) loses its
+  waveform: the stored stamp no longer matches, so `/Waveform/{itemId}` answers 404 until a run
+  computes it again. Told of the change (realtime monitor, or `POST /Library/Media/Updated`),
+  Jellyfin refreshes that one item, sees the new modification time and saves it, which raises
+  `ItemUpdated` (at v12.3: FileRefresher.cs:155, BaseItem.cs:2310, MetadataService.cs:376-397,
+  LibraryManager.cs:2744). From 0.5.1 the watcher compares the file's stamp with the store's on
+  each such save (`IAnalysedFiles`, the store's one read-only question) and, with the waveform
+  option on, starts the task after the same quiet minute, in one run with any new tracks. Never
+  Audio Normalization: the track keeps its level, and that task measures only tracks without
+  one. A track with no waveform yet is not counted (it was counted when added; a file ffmpeg
+  cannot read is left to the daily run), and a file changed without Jellyfin being told waits
+  for the next scan, as before. Seen on the author's server: 859 tracks converted from FLAC, then
+  rewritten again 40 minutes later, waited until the next morning's run.
 - Jellyfin adds a folder's tracks first and reads their tags afterwards, and Audio Normalization
   saves whole items it read before measuring them: started too early, it would write back
   tracks without their tags (title, artists, album, genres). So the wait also restarts on each
