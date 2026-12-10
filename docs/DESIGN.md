@@ -75,7 +75,7 @@ cannot collide with them.
   task's. A fresh install runs it an hour after the server starts (Jellyfin's rule for interval
   tasks that never ran). **It is also queued after every full library scan** (an
   `ILibraryPostScanTask`), and **one minute after new music tracks arrive** (from 0.4) or an
-  analysed track's file is rewritten (from 0.5.2), unless turned off (see
+  analysed track's file is rewritten (from 0.5.3), unless turned off (see
   [Settings](#settings)), so a track added to the library is analysed minutes
   later rather than at the next scheduled run. Jellyfin starts a queued task at once if it is
   idle; if it is running, the request waits until the next task to end, any task, and is then
@@ -169,19 +169,21 @@ books library is an `AudioBook` and does not count) and, once the library has be
   Jellyfin refreshes the item (or its folder, when several files in it changed:
   LibraryMonitor.cs:447-452), sees the new modification time and saves the item, which raises
   `ItemUpdated` (at v12.3: FileRefresher.cs:155, BaseItem.cs:2310, MetadataService.cs:376-397,
-  LibraryManager.cs:2744). From 0.5.2 the watcher compares the file's stamp with the store's on
+  LibraryManager.cs:2744). From 0.5.3 the watcher compares the file's stamp with the store's on
   each such save (`IAnalysedFiles`, the store's one read-only question) and, with the waveform
   option on, starts the task after the same quiet minute, in one run with any new tracks. It
   does not queue Audio Normalization for such a track, which keeps its level (that task
   measures only tracks without one); a save of a track still without a level cancels a running
   Audio Normalization, as for any track (below). And the task itself reads each file's stamp
   just before decoding it, and before it ends does again any track whose file changed during
-  the run: the watcher's request is dropped if some other task ends while the run goes on.
-  Limits: a track with no waveform yet is not counted on a save (it was counted when added, or
-  ffmpeg cannot read it and it is left to the daily run), whereas one analysed before that no
-  longer decodes is tried again at each save; a file changed without Jellyfin being told, or
-  rewritten by a tagger that keeps its modification time (Jellyfin sees a change only beyond
-  1 s, BaseItemExtensions.cs:129), waits for the next daily run, which compares sizes too. Seen
+  the run, `TriesPerRun` decodes at most: the watcher's request is dropped if some other task
+  ends while the run goes on, and a file still being written (a download, a copy) must not keep
+  the run going. Limits: a track with no waveform yet is not counted on a save (it was counted
+  when added, or ffmpeg cannot read it and it is left to the next scheduled run or library
+  scan), whereas one analysed before that no longer decodes is tried again at each save; a file
+  changed without Jellyfin being told, or rewritten by a tagger that keeps its modification time
+  (Jellyfin sees a change only beyond 1 s, BaseItemExtensions.cs:129), waits for the next
+  scheduled run or library scan, which compare sizes too. Seen
   on the author's server: 859 tracks converted from FLAC, then rewritten again 40 minutes later,
   waited until the next morning's run.
 - Jellyfin adds a folder's tracks first and reads their tags afterwards, and Audio Normalization
@@ -254,6 +256,7 @@ Every other value meant to be changed is a named constant in
 | `LoudnessFloor` | -70 LUFS | what silence and anything quieter reads |
 | `LoudnessDecimals` | 1 | decimals kept in each loudness value |
 | `FfmpegTimeout` | 5 min | longest ffmpeg may take on one track |
+| `TriesPerRun` | 2 | decodes of one track in one run: once, then again if its file changed since; a file still being written is left to the next run |
 | `TaskInterval` | 24 h | default schedule of the task (the dashboard can change it) |
 | `NewTrackQuietPeriod` | 60 s | how long the library must be quiet before the tasks for new tracks start |
 | `HeldRunWarning` | 30 min | how long those tasks may be held before the log says what holds them |
